@@ -1,0 +1,185 @@
+---
+title: "Clean CR800 .dat data file"
+author: "Taro Katayama & Brent Wilder"
+date: '2022-06-10'
+output: html_document
+editor_options: 
+  chunk_output_type: console
+---
+```{r}
+# R Script to convert .dat files to CSV format
+# Handles files with naming convention: YYYYmmdd_CR800Series_DataTableInfo_XX.dat
+
+# Load required libraries
+library(readr)
+library(dplyr)
+library(tidyverse)
+```
+
+```{r}
+# R Script to convert .dat files to CSV format
+# Handles files with naming convention: YYYYmmdd_CR800Series_DataTableInfo_XX.dat
+
+# Define the four site names
+site_names <- c("EB", "TP", "NN", "SB")
+
+# Set the directory containing the .dat files (modify as needed)
+input_dir <- "./Data/RAW/"  # Current directory - change this to your data directory
+output_dir <- "./Data/PROCESSED/"  # Output directory - change this if you want CSV files elsewhere
+
+# Get list of all .dat files in the directory
+dat_files <- list.files(path = input_dir, pattern = "*.dat$", full.names = TRUE)
+
+# Filter files that match either naming convention
+# Old format: YYYYmmdd_CR800Series_DataTableInfo_XX.dat
+# New format: YYYYmmddCR800Series_DataTableInfo_XX.dat
+pattern1 <- "\\d{8}_CR800Series_FogTable_[A-Z]{2}\\.dat$"  # With underscore
+pattern2 <- "\\d{8}CR800Series_FogTable_[A-Z]{2}\\.dat$"   # Without underscore
+
+matching_files <- dat_files[grepl(pattern1, basename(dat_files)) | grepl(pattern2, basename(dat_files))]
+
+cat("Found", length(matching_files), "matching .dat files\n")
+
+# Track files processed vs skipped
+files_processed <- 0
+files_skipped <- 0
+
+# Process each matching file
+for (i in 1:length(matching_files)) {
+  
+  # Get current file path and name
+  current_file <- matching_files[i]
+  file_name <- basename(current_file)
+  
+  # Create output filename using standardized old format (with underscore)
+  file_base <- gsub("\\.dat$", "", file_name)
+  
+  # Check if it's new format (without underscore) and standardize to old format
+  if (grepl("^\\d{8}CR800Series", file_base)) {
+    # New format: add underscore after date
+    standardized_name <- gsub("^(\\d{8})(CR800Series.*)", "\\1_\\2", file_base)
+  } else {
+    # Old format: keep as is
+    standardized_name <- file_base
+  }
+  
+  output_filename <- paste0(standardized_name, ".csv")
+  output_path <- file.path(output_dir, output_filename)
+  
+  # Check if output file already exists
+  if (file.exists(output_path)) {
+    cat("File", i, "of", length(matching_files), ":", file_name, "-> SKIPPED (CSV already exists)\n")
+    files_skipped <- files_skipped + 1
+    next
+  }
+  
+  cat("Processing file", i, "of", length(matching_files), ":", file_name, "\n")
+  
+  tryCatch({
+    # First, let's examine the file structure
+    cat("  -> Examining file structure...\n")
+    first_few_lines <- readLines(current_file, n = 10)
+    cat("  -> First 10 lines:\n")
+    for(j in 1:min(10, length(first_few_lines))) {
+      cat("    Line", j, ":", substr(first_few_lines[j], 1, 150), "\n")
+    }
+    
+    # Try reading with more flexible parameters to avoid parsing issues
+    # Use read_csv with guess_max to sample more rows for column type detection
+    data <- read_csv(current_file, 
+                     skip = 1,  # Skip header row - adjust if needed
+                     col_names = TRUE,
+                     show_col_types = FALSE,
+                     guess_max = min(1000, length(first_few_lines)),  # Sample more rows for type guessing
+                     locale = locale(encoding = "UTF-8"),
+                     col_types = cols(.default = col_character()))  # Read everything as character first
+    
+    # Check for parsing problems
+    parsing_problems <- problems(data)
+    if(nrow(parsing_problems) > 0) {
+      cat("  -> WARNING: Found", nrow(parsing_problems), "parsing issues\n")
+      cat("  -> First few parsing problems:\n")
+      print(head(parsing_problems, 3))
+      
+      # Try alternative reading method if there are many problems
+      if(nrow(parsing_problems) > nrow(data) * 0.1) {  # If >10% of data has issues
+        cat("  -> Too many parsing issues, trying alternative method...\n")
+        
+        # Try reading as tab-separated
+        data_alt <- read_delim(current_file,
+                              delim = "\t",
+                              skip = 1,
+                              col_names = TRUE,
+                              show_col_types = FALSE,
+                              col_types = cols(.default = col_character()))
+        
+        if(ncol(data_alt) > ncol(data)) {
+          cat("  -> Tab-delimited reading worked better, using that\n")
+          data <- data_alt
+        }
+      }
+    }
+    
+    # Optional: Remove any additional metadata rows that might be present
+    # Campbell Scientific loggers often have units in row 2, data types in row 3
+    if (nrow(data) > 0) {
+      # Remove rows that might contain units or data types (adjust as needed)
+      # Uncomment the next line if your files have units/data type rows
+      # data <- data[-c(1, 2), ]
+    }
+    
+    # Write to CSV
+    write_csv(data, output_path)
+    
+    cat("  -> Successfully converted to:", output_filename, "\n")
+    cat("  -> Rows:", nrow(data), "Columns:", ncol(data), "\n\n")
+    files_processed <- files_processed + 1
+    
+  }, error = function(e) {
+    cat("  -> ERROR processing", file_name, ":", e$message, "\n\n")
+  })
+}
+
+cat("Conversion complete!\n")
+cat("Files processed:", files_processed, "\n")
+cat("Files skipped (already exist):", files_skipped, "\n")
+cat("Total files found:", length(matching_files), "\n")
+```
+
+
+```{r setup, include=FALSE}
+#read in most recent weewx files
+EB_weewx<- read.csv("./Data/RAW/20250814_weewx_EB.csv")
+TP_weewx<- read.csv("./Data/Raw/20250818_weewx_TP.csv")
+
+#minimal cleaning of data and pulling all relevant columns
+#note time is in UNIX time, so we are converting to as.date. Will create two date columns, one that sorts as the YYYY-MM-DD and one that breaks it down to every 10 min (this one will be in POSIXct time)
+EB_weewx_clean <- EB_weewx %>%
+  mutate(
+    Date = as.POSIXct(dateTime, origin = "1970-01-01", tz = "UTC"),
+    RegularDate = as.Date(Date)  # Use the corrected column name 'Date'
+  )%>%
+  select(barometer, dewpoint, outHumidity, outTemp, rain, windchill:RegularDate)%>%
+  slice(-(1:10))%>%
+  mutate(barometer_atm= barometer/29.92)%>%
+  select(RegularDate, Date,barometer_atm, dewpoint:windSpeed )
+        
+#Repeating steps for TidePool station
+TP_weewx_clean <- TP_weewx %>%
+  mutate(
+    Date = as.POSIXct(dateTime, origin = "1970-01-01", tz = "US/Pacific"),  # Ensure you're referencing the right column
+    RegularDate = as.Date(Date)  # Use the corrected column name 'Date'
+  )%>%
+  select(barometer, dewpoint, outHumidity, outTemp, rain, windchill:RegularDate)%>%
+  slice(-(1:10))%>%
+  mutate(barometer_atm= barometer/29.92)%>%
+  select(RegularDate, Date,barometer_atm, dewpoint:windSpeed )
+```
+
+
+```{r}
+#Save Files
+write.csv(EB_weewx_clean, "./Data/PROCESSED/20250815_weewx_EB_FINAL.csv")
+write.csv(TP_weewx_clean, "./Data/PROCESSED/20250818_weewx_TP_FINAL.csv")
+```
+

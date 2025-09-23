@@ -1,0 +1,409 @@
+---
+title: "Diagnostic plots"
+output: html_document
+date: "2025-08-20"
+editor_options: 
+  chunk_output_type: console
+---
+
+
+
+```{r}
+# Load required libraries
+library(ggplot2)
+library(dplyr)
+library(tidyverse)
+library(scales)
+library(tidyr)
+#install.packages("broom")
+library(broom)
+```
+
+```{r}
+#read csv
+combined_fog_data<- read.csv("./Data/PROCESSED/all_fog_station_data.csv")
+```
+
+```{r}
+combined_fog_data <- combined_fog_data %>%
+  mutate(
+    # Convert to datetime (adjust column names and format as needed)
+    datetime = ymd_hms(paste(date, time)),  # Replace with your actual column names
+    Station = as.factor(Station)
+  ) %>%
+  # Filter out erroneous values
+  filter(
+    !is.na(AirT_C_Avg),           # Remove missing values
+    AirT_C_Avg >= -10,            # Remove unreasonably low temps (adjust threshold as needed)
+    AirT_C_Avg <= 60             # Remove unreasonably high temps (adjust threshold as needed)
+  ) %>%
+  # Add time components for better aggregation
+  mutate(
+    date = as.Date(datetime),
+    hour = hour(datetime),
+    month = month(datetime),
+    year = year(datetime),
+    year_month = floor_date(datetime, "month")
+  )
+
+
+daily_summary <- combined_fog_data %>%
+  group_by(Station, date) %>%
+  summarise(
+    daily_avg = mean(AirT_C_Avg, na.rm = TRUE),
+    daily_min = min(AirT_C_Avg, na.rm = TRUE),
+    daily_max = max(AirT_C_Avg, na.rm = TRUE),
+    n_obs = n(),
+    .groups = 'drop'
+  ) %>%
+  filter(n_obs >= 72)
+
+
+p1 <- ggplot(daily_summary, aes(x = date, y = daily_avg, color = Station)) +
+  geom_line(alpha = 0.7, size = 0.5) +
+  geom_smooth(method = "loess", span = 0.1, se = FALSE, size = 1.2) +  # Smooth trend line
+  
+  labs(
+    title = "Daily Average Air Temperature by Station",
+    subtitle = "Smoothed trend lines show seasonal patterns",
+    x = "Date",
+    y = "Daily Average Air Temperature (°C)",
+    color = "Station"
+  ) +
+  
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    plot.subtitle = element_text(size = 12, color = "gray60"),
+    legend.position = "bottom",
+    panel.grid.minor = element_blank(),
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  ) +
+  
+  scale_x_date(
+    date_breaks = "3 months",
+    date_labels = "%Y-%m"
+  ) +
+  
+  scale_color_brewer(type = "qual", palette = "Set2")
+
+print(p1)
+```
+
+
+```{r}
+daily_summary_gaps <- daily_summary %>%
+  arrange(Station, date) %>%
+  group_by(Station) %>%
+  mutate(
+    # Calculate days between consecutive observations
+    days_diff = c(0, diff(as.numeric(date))),
+    # Create new group ID when gap > 7 days (adjust threshold as needed)
+    gap_group = cumsum(days_diff > 7)  # 7-day gap threshold
+  ) %>%
+  ungroup() %>%
+  mutate(
+    # Create unique segment ID combining station and gap group
+    segment_id = paste(Station, gap_group, sep = "_")
+  )
+
+p3 <- ggplot(daily_summary_gaps, aes(x = date, y = daily_avg)) +
+  # Use segment_id to prevent lines from connecting across gaps
+  geom_line(aes(group = segment_id), color = "steelblue", alpha = 0.6, size = 0.3) +
+  # Apply smooth to each segment separately - no interpolation across gaps
+  geom_smooth(aes(group = segment_id), method = "loess", span = 0.2, se = FALSE, 
+              color = "red", size = 0.8, alpha = 0.7) +
+  
+  facet_wrap(~Station, scales = "free_y", ncol = 2) +
+  
+  labs(
+    title = "Daily Average Air Temperature Trends by Station",
+    subtitle = "Individual station trends with confidence intervals",
+    x = "Date",
+    y = "Daily Avg Temp (°C)"
+  ) +
+  
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    plot.subtitle = element_text(size = 12, color = "gray60"),
+    strip.text = element_text(face = "bold", size = 10),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+    panel.grid.minor = element_blank()
+  ) +
+  
+  scale_x_date(
+    date_breaks = "1 year",
+    date_labels = "%Y"
+  )
+
+print(p3)
+```
+
+```{r}
+
+# Assuming combined_fog_data is already loaded
+# STEP 1: Quality Control on Individual Sensors FIRST
+df_qc <- combined_fog_data %>%
+  # Keep only complete observations
+  filter(
+    !is.na(LWmV_17ft_Avg), !is.na(LWmV_50ft_Avg), !is.na(LWmV_66ft_Avg),
+    !is.na(Rain_mm_Tot), !is.na(Station)
+  ) %>%
+  # Apply QC to each row
+  rowwise() %>%
+  mutate(
+    # Get the three sensor values as a vector
+    sensors = list(c(LWmV_17ft_Avg, LWmV_50ft_Avg, LWmV_66ft_Avg)),
+    
+    # Calculate robust statistics
+    sensor_median = median(sensors[[1]]),
+    sensor_mad = mad(sensors[[1]], constant = 1.4826),
+    
+    # Set minimum threshold to avoid overly sensitive detection
+    mad_threshold = pmax(sensor_mad * 2.5, 100),
+    
+    # For each sensor, compare against the other two sensors
+    other_17ft = median(c(LWmV_50ft_Avg, LWmV_66ft_Avg)),
+    other_50ft = median(c(LWmV_17ft_Avg, LWmV_66ft_Avg)), 
+    other_66ft = median(c(LWmV_17ft_Avg, LWmV_50ft_Avg)),
+    
+    # Flag outliers: sensor deviates too much from the other two
+    flag_17ft = abs(LWmV_17ft_Avg - other_17ft) > mad_threshold,
+    flag_50ft = abs(LWmV_50ft_Avg - other_50ft) > mad_threshold,
+    flag_66ft = abs(LWmV_66ft_Avg - other_66ft) > mad_threshold,
+    
+    # Clean the sensor values (set flagged values to NA)
+    LWmV_17ft_QC = ifelse(flag_17ft, NA, LWmV_17ft_Avg),
+    LWmV_50ft_QC = ifelse(flag_50ft, NA, LWmV_50ft_Avg),
+    LWmV_66ft_QC = ifelse(flag_66ft, NA, LWmV_66ft_Avg),
+    
+    # Count how many sensors passed QC
+    n_valid_sensors = sum(!is.na(c(LWmV_17ft_QC, LWmV_50ft_QC, LWmV_66ft_QC))),
+    
+    # Track which sensors were flagged
+    any_flags = flag_17ft | flag_50ft | flag_66ft
+  ) %>%
+  ungroup() %>%
+  # Only keep observations with at least 2 good sensors
+  filter(n_valid_sensors >= 2)
+
+# STEP 2: Calculate Mean from QC'd Sensors and Define Fog
+df_clean <- df_qc %>%
+  mutate(
+    # Calculate average ONLY from quality-controlled sensors
+    avg_leaf_wetness_QC = rowMeans(select(., LWmV_17ft_QC, LWmV_50ft_QC, LWmV_66ft_QC), na.rm = TRUE),
+    
+    # Define fog using QC'd average: >335.9 AND no rain
+    is_fog_QC = avg_leaf_wetness_QC > 335.9 & Rain_mm_Tot == 0,
+    
+    # Add station information
+    Station = factor(Station, levels = c("Tidepool", "New New", "Event Bluff", "Spicy Bunker")),
+    Side = ifelse(Station == "Spicy Bunker", "Bayside", "Pacific Side"),
+    Elevation = case_when(
+      Station == "Tidepool" ~ "Low",
+      Station == "New New" ~ "Medium",
+      Station == "Event Bluff" ~ "High", 
+      Station == "Spicy Bunker" ~ "Bayside"
+    ),
+    Elevation = factor(Elevation, levels = c("Low", "Medium", "High", "Bayside"))
+  ) %>%
+  # Add datetime parsing (adjust format to match your data)
+  mutate(
+    datetime = as.POSIXct(paste(date, time), format = "%Y-%m-%d %H:%M:%S"),
+    date_only = as.Date(datetime),
+    hour = as.numeric(format(datetime, "%H")),
+    month = as.numeric(format(datetime, "%m")), 
+    year = as.numeric(format(datetime, "%Y"))
+  )
+
+# STEP 3: Calculate Daily Fog Hours
+daily_fog_hours_all <- df_clean %>%
+  group_by(Station, date_only, Side, Elevation) %>%
+  summarise(
+    fog_hours = sum(is_fog_QC, na.rm = TRUE) / 6,  # Assuming 10-minute intervals (6 per hour)
+    total_observations = n(),
+    .groups = 'drop'
+  ) %>%
+  # Only keep days with at least 80% data coverage
+  filter(total_observations >= 115)  # At least 115 out of 144 possible 10-min intervals
+
+# Option 1: All available data (what we calculated above)
+daily_fog_hours <- daily_fog_hours_all
+
+# Option 2: Only days where ALL stations have data
+complete_days <- daily_fog_hours_all %>%
+  group_by(date_only) %>%
+  summarise(n_stations = n(), .groups = 'drop') %>%
+  filter(n_stations == 4) %>%
+  pull(date_only)
+
+daily_fog_hours_complete <- daily_fog_hours_all %>%
+  filter(date_only %in% complete_days)
+
+# Display data availability summary
+cat("Data Availability Summary:\n")
+cat("All available data:", nrow(daily_fog_hours_all), "station-days\n")
+cat("Complete days only:", nrow(daily_fog_hours_complete), "station-days\n")
+cat("Days with all 4 stations:", length(complete_days), "days\n")
+
+station_coverage <- daily_fog_hours_all %>%
+  group_by(Station) %>%
+  summarise(n_days = n(), .groups = 'drop') %>%
+  arrange(desc(n_days))
+cat("\nDays of data per station:\n")
+print(station_coverage)
+
+# Choose which dataset to use for analysis
+# CHANGE THIS LINE to switch between options:
+daily_fog_hours <- daily_fog_hours_complete  # Use daily_fog_hours_complete for complete days only
+
+# STEP 4: Calculate Median Daily Fog Hours by Station
+median_fog_summary <- daily_fog_hours %>%
+  group_by(Station, Side, Elevation) %>%
+  summarise(
+    median_fog_hours = median(fog_hours, na.rm = TRUE),
+    mean_fog_hours = mean(fog_hours, na.rm = TRUE),
+    q25 = quantile(fog_hours, 0.25, na.rm = TRUE),
+    q75 = quantile(fog_hours, 0.75, na.rm = TRUE),
+    n_days = n(),
+    # Calculate percentage of days with fog
+    days_with_fog = sum(fog_hours > 0, na.rm = TRUE),
+    percent_fog_days = round(100 * days_with_fog / n(), 1),
+    .groups = 'drop'
+  ) %>%
+  arrange(median_fog_hours)
+
+# Display summary with fog day percentages
+print("Median Daily Fog Hours by Station:")
+print(median_fog_summary)
+
+# Interpretation of median = 0
+cat("\nInterpretation of Results:\n")
+zero_median_stations <- median_fog_summary$Station[median_fog_summary$median_fog_hours == 0]
+if(length(zero_median_stations) > 0) {
+  cat("Stations with median = 0 fog hours:\n")
+  for(station in zero_median_stations) {
+    pct <- median_fog_summary$percent_fog_days[median_fog_summary$Station == station]
+    cat(paste0("- ", station, ": ", pct, "% of days had fog (less than 50% of days)\n"))
+  }
+}
+
+# STEP 5: Statistical Analysis - ANOVA
+# Perform ANOVA on daily fog hours
+anova_model <- aov(fog_hours ~ Station, data = daily_fog_hours)
+anova_summary <- summary(anova_model)
+
+print("\nANOVA Results:")
+print(anova_summary)
+
+# Check ANOVA assumptions
+par(mfrow = c(2, 2))
+plot(anova_model)
+par(mfrow = c(1, 1))
+
+# STEP 6: Post-hoc Tukey HSD Test
+tukey_results <- TukeyHSD(anova_model)
+print("\nTukey HSD Post-hoc Test Results:")
+print(tukey_results)
+
+# STEP 7: Create Median Daily Fog Hours Plot
+p1 <- ggplot(median_fog_summary, aes(x = reorder(Station, median_fog_hours), y = median_fog_hours, fill = Side)) +
+  geom_col(alpha = 0.8, width = 0.7) +
+  geom_text(aes(label = paste0(round(median_fog_hours, 1), " hrs")), 
+            vjust = -0.3, size = 3.5, fontweight = "bold") +
+  scale_fill_manual(values = c("Pacific Side" = "#2E86AB", "Bayside" = "#A23B72")) +
+  labs(
+    title = "Median Daily Fog Hours by Station",
+    subtitle = "Based on Quality-Controlled Leaf Wetness Data (>335.9 mV, No Rain)",
+    x = "Station",
+    y = "Median Daily Fog Hours",
+    fill = "Location"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    plot.subtitle = element_text(size = 11, color = "gray60"),
+    axis.title = element_text(size = 12),
+    axis.text = element_text(size = 10),
+    legend.title = element_text(size = 11),
+    legend.text = element_text(size = 10),
+    panel.grid.minor = element_blank()
+  ) +
+  ylim(0, max(median_fog_summary$median_fog_hours) * 1.15)
+
+print(p1)
+
+# STEP 8: Create Boxplot of Daily Fog Hours
+p2 <- ggplot(daily_fog_hours, aes(x = reorder(Station, fog_hours, FUN = median), y = fog_hours, fill = Side)) +
+  geom_boxplot(alpha = 0.8, outlier.alpha = 0.6) +
+  scale_fill_manual(values = c("Pacific Side" = "#2E86AB", "Bayside" = "#A23B72")) +
+  labs(
+    title = "Distribution of Daily Fog Hours by Station",
+    subtitle = paste0("Based on ", nrow(daily_fog_hours), " station-days of data"),
+    x = "Station",
+    y = "Daily Fog Hours",
+    fill = "Location"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    plot.subtitle = element_text(size = 11, color = "gray60"),
+    axis.title = element_text(size = 12),
+    axis.text = element_text(size = 10),
+    legend.title = element_text(size = 11),
+    legend.text = element_text(size = 10),
+    panel.grid.minor = element_blank()
+  )
+
+print(p2)
+
+# STEP 9: Additional Summary Statistics
+print("\nDetailed Summary Statistics:")
+detailed_summary <- daily_fog_hours %>%
+  group_by(Station) %>%
+  summarise(
+    n_days = n(),
+    mean_fog_hours = round(mean(fog_hours, na.rm = TRUE), 2),
+    median_fog_hours = round(median(fog_hours, na.rm = TRUE), 2),
+    sd_fog_hours = round(sd(fog_hours, na.rm = TRUE), 2),
+    min_fog_hours = round(min(fog_hours, na.rm = TRUE), 2),
+    max_fog_hours = round(max(fog_hours, na.rm = TRUE), 2),
+    q25 = round(quantile(fog_hours, 0.25, na.rm = TRUE), 2),
+    q75 = round(quantile(fog_hours, 0.75, na.rm = TRUE), 2),
+    days_with_fog = sum(fog_hours > 0),
+    percent_fog_days = round(100 * sum(fog_hours > 0) / n(), 1),
+    .groups = 'drop'
+  )
+
+print(detailed_summary)
+
+# Additional fog pattern analysis
+cat("\nFog Pattern Analysis:\n")
+fog_patterns <- daily_fog_hours %>%
+  mutate(
+    fog_category = case_when(
+      fog_hours == 0 ~ "No fog",
+      fog_hours > 0 & fog_hours <= 2 ~ "Light fog (0-2 hrs)",
+      fog_hours > 2 & fog_hours <= 6 ~ "Moderate fog (2-6 hrs)",
+      fog_hours > 6 ~ "Heavy fog (>6 hrs)"
+    )
+  ) %>%
+  group_by(Station, fog_category) %>%
+  summarise(n = n(), .groups = 'drop') %>%
+  group_by(Station) %>%
+  mutate(percent = round(100 * n / sum(n), 1)) %>%
+  arrange(Station, desc(n))
+
+print(fog_patterns)
+
+# STEP 10: Create a combined visualization
+library(gridExtra)
+combined_plot <- grid.arrange(p1, p2, ncol = 1, heights = c(1, 1.2))
+
+# Save plots if desired
+# ggsave("median_fog_hours.png", p1, width = 10, height = 6, dpi = 300)
+# ggsave("fog_hours_boxplot.png", p2, width = 10, height = 6, dpi = 300)
+# ggsave("combined_fog_analysis.png", combined_plot, width = 10, height = 12, dpi = 300)
+```
+

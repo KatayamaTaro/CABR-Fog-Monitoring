@@ -1,0 +1,285 @@
+---
+title: "Fog_Analysis"
+output: html_document
+date: "2025-08-18"
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r}
+library(tidyverse)
+library(lubridate)
+```
+
+
+```{r}
+getwd()
+
+#Load TP CR 800 Data
+TP_01_23<-read.csv("./Data/PROCESSED/20230119_CR800Series_FogTable_TP.csv")
+TP_05_23<-read.csv("./Data/PROCESSED/20230526_CR800Series_FogTable_TP.csv")
+TP_11_23<-read.csv("./Data/PROCESSED/20231109_CR800Series_FogTable_TP.csv")
+TP_03_24<-read.csv("./Data/PROCESSED/20240313_CR800Series_FogTable_TP.csv")
+TP_10_24<-read.csv("./Data/PROCESSED/20241010_CR800Series_FogTable_TP.csv")
+TP_08_25<-read.csv("./Data/PROCESSED/20250818_CR800Series_FogTable_TP.csv")
+
+#Removing 2 rows that show units
+TP_01_23<- TP_01_23[-(1:2), ]
+TP_05_23<- TP_05_23[-(1:2), ]
+TP_11_23<- TP_11_23[-(1:2), ]
+TP_03_24<- TP_03_24[-(1:2), ]
+TP_10_24<- TP_10_24[-(1:2), ]
+TP_08_25<- TP_08_25[-(1:2), ]
+```
+
+```{r}
+#Load EB CR 800 Data 
+EB_05_23<- read.csv("./Data/PROCESSED/20230526_CR800Series_FogTable_EB.csv")
+EB_11_23<- read.csv("./Data/PROCESSED/20231109_CR800Series_FogTable_EB.csv")
+EB_03_24<- read.csv("./Data/PROCESSED/20240313_CR800Series_FogTable_EB.csv")
+EB_10_24<- read.csv("./Data/PROCESSED/20241007_CR800Series_FogTable_EB.csv")
+EB_02_25<- read.csv("./Data/PROCESSED/20250206_CR800Series_FogTable_EB.csv")
+EB_08_25<- read.csv("./Data/PROCESSED/20250814_CR800Series_FogTable_EB.csv")
+
+#Removing 2 rows that show units
+EB_05_23<- EB_05_23[-(1:2), ]
+EB_11_23<- EB_11_23[-(1:2), ]
+EB_03_24<- EB_03_24[-(1:2), ]
+EB_10_24<- EB_10_24[-(1:2), ]
+EB_02_25<- EB_02_25[-(1:2), ]
+EB_08_25<- EB_08_25[-(1:2), ]
+```
+
+```{r}
+#Load NN CR 800 Data 
+NN_01_23<- read.csv("./Data/PROCESSED/20230119_CR800Series_FogTable_NN.csv")
+NN_05_23<- read.csv("./Data/PROCESSED/20230526_CR800Series_FogTable_NN.csv")
+NN_11_23<- read.csv("./Data/PROCESSED/20231109_CR800Series_FogTable_NN.csv")
+NN_03_24<- read.csv("./Data/PROCESSED/20240313_CR800Series_FogTable_NN.csv")
+NN_10_24<- read.csv("./Data/PROCESSED/20241010_CR800Series_FogTable_NN.csv")
+NN_02_25<- read.csv("./Data/PROCESSED/20250206_CR800Series_FogTable_NN.csv")
+NN_08_25<- read.csv("./Data/PROCESSED/20250815_CR800Series_FogTable_NN.csv")
+
+#Removing 2 rows that show units
+NN_01_23<- NN_01_23[-(1:2), ]
+NN_05_23<- NN_05_23[-(1:2), ]
+NN_11_23<- NN_11_23[-(1:2), ]
+NN_03_24<- NN_03_24[-(1:2), ]
+NN_10_24<- NN_10_24[-(1:2), ]
+NN_02_25<- NN_02_25[-(1:2), ]
+NN_08_25<- NN_08_25[-(1:2), ]
+```
+
+```{r}
+#Load SB CR 800 Data
+SB_02_23<- read.csv("./Data/PROCESSED/20230221_CR800Series_Fogtable_SB.csv")
+SB_05_23<- read.csv("./Data/PROCESSED/20230526_CR800Series_Fogtable_SB.csv")
+SB_11_23<- read.csv("./Data/PROCESSED/20231109_CR800Series_Fogtable_SB.csv")
+SB_03_24<- read.csv("./Data/PROCESSED/20240313_CR800Series_FogTable_SB.csv")
+SB_08_25<- read.csv("./Data/PROCESSED/20250825_CR800Series_FogTable_SB.csv")
+
+#Removing 2 rows that show units
+SB_02_23<- SB_02_23[-(1:2), ]
+SB_05_23<- SB_05_23[-(1:2), ]
+SB_11_23<- SB_11_23[-(1:2), ]
+SB_03_24<- SB_03_24[-(1:2), ]
+SB_08_25<- SB_08_25[-(1:2), ]
+
+```
+
+
+
+```{r}
+#function that converts TIMESTAMP to proper date format and cleans up raw data
+
+# Clean the dataset for joining by TIMESTAMP
+clean_data <- function(df) {
+  
+  # Convert TIMESTAMP to separate date and time columns
+  # Assuming TIMESTAMP is in format "2023-05-14 06:10:00"
+  df_cleaned <- df %>%
+    mutate(
+      # Convert TIMESTAMP to datetime first
+      datetime_temp = as.POSIXct(TIMESTAMP, format = "%Y-%m-%d %H:%M:%S"),
+      
+      # Extract date component (removes time)
+      date = as.Date(datetime_temp),
+      
+      # Extract time component (keeps 10-minute intervals)
+      time = format(datetime_temp, "%H:%M:%S"),
+      
+      # Remove the temporary datetime column
+      datetime_temp = NULL,
+      
+      # Convert 'NAN' strings to NA, then convert numeric columns from character to numeric
+      # This handles both 'NAN' and regular character-to-numeric conversion
+      across(where(is.character) & !c(date, time), ~ {
+        .x[.x == "NAN"] <- NA  # Convert 'NAN' strings to NA
+        suppressWarnings(as.numeric(.x))         # Then convert to numeric (NA values are preserved)
+      })
+    ) %>%
+    
+    # Remove the unneeded columns
+    select(-TIMESTAMP, -RECORD, -Invalid_Wind_Tot) %>%
+    
+    # Relocate date and time columns to the front
+    relocate(date, time) %>%
+    
+    # Remove columns with all NA values or mostly empty
+    select(where(~ !all(is.na(.x)))) %>%
+    
+    # Remove duplicate rows if any
+    distinct() %>%
+    
+    # Arrange by date and time for better organization
+    arrange(date, time)
+  
+  return(df_cleaned)
+}
+
+# Efficient function to combine datasets and eliminates any duplicate date-time. Also runs the previous clean_data function
+join_datasets_simple <- function(...) {
+  
+  # Get all datasets passed as arguments
+  datasets <- list(...)
+  
+  # Clean all datasets
+  cleaned_datasets <- lapply(datasets, clean_data)
+  
+  # Stack all datasets on top of each other
+  result <- bind_rows(cleaned_datasets) %>%
+    # Remove duplicate date-time combinations, keeping first occurrence
+    distinct(date, time, .keep_all = TRUE) %>%
+    # Sort by date and time
+    arrange(date, time)
+  
+  return(result)
+}
+```
+
+```{r}
+#Run function that cleans data and joins multiple datasets. Separated by site name
+combined_data_TP <- join_datasets_simple(TP_01_23, TP_11_23, TP_05_23, TP_03_24, TP_10_24, TP_08_25)
+combined_data_EB<- join_datasets_simple(EB_05_23, EB_11_23, EB_03_24, EB_10_24, EB_02_25, EB_08_25)
+combined_data_NN<- join_datasets_simple(NN_01_23, NN_05_23, NN_11_23, NN_03_24, NN_10_24, NN_02_25, NN_08_25)
+combined_data_SB<- join_datasets_simple(SB_02_23, SB_05_23, SB_11_23, SB_03_24, SB_08_25)
+```
+
+```{r}
+#Removing intermediary files
+rm(EB_02_25, EB_03_24, EB_08_25, EB_10_24, EB_11_23, NN_02_25, NN_03_24, NN_08_25, NN_10_24, NN_11_23, TP_03_24, TP_08_25, TP_10_24, TP_11_23, SB_03_24, SB_11_23, SB_08_25)
+```
+
+
+```{r}
+#Load weewx files
+EB_Weewx<- read.csv("./Data/PROCESSED/20250815_weewx_EB_FINAL.csv")
+TP_Weewx<- read.csv("./Data/PROCESSED/20250818_weewx_TP_FINAL.csv")
+```
+
+
+```{r}
+EB_Weewx_clean<- EB_Weewx%>%
+  rename(date=RegularDate)%>%
+  mutate(
+    date=as.Date(date),
+    datetime_temp = as.POSIXct(Date, format = "%Y-%m-%d %H:%M:%S"),
+    time = ifelse(is.na(datetime_temp), "00:00:00", format(datetime_temp, "%H:%M:%S"))
+  )%>%
+  select(-Date, -datetime_temp, -X, -windchill, -dewpoint, -windGust, -windDir, -windrun)%>%
+  arrange(date, time)%>%
+  relocate(date, time)
+
+TP_Weewx_clean<- TP_Weewx%>%
+  rename(date=RegularDate)%>%
+  mutate(
+    date=as.Date(date),
+    datetime_temp = as.POSIXct(Date, format = "%Y-%m-%d %H:%M:%S"),
+    time = ifelse(is.na(datetime_temp), "00:00:00", format(datetime_temp, "%H:%M:%S"))
+  )%>%
+  select(-Date, -datetime_temp, -X, -windchill, -dewpoint, -windGust, -windDir, -windrun)%>%
+  arrange(date, time)%>%
+  relocate(date,time)
+
+EB_Weewx_clean<- EB_Weewx_clean%>%
+  # convert rain units from inches to millimeter 
+  mutate(rain = rain*25.4) %>% 
+  # convert windSpeed units from miles per hour to meters per second
+  mutate(windSpeed = windSpeed*0.44704) %>%
+  # convert temperature units from Fahrenheit to Celsius
+  mutate(outTemp = (outTemp-32) * (5/9)) %>% 
+  # rename the columns selected to match CR800 tables
+  rename(Rain_mm_Tot = rain,
+         WS_ms_Avg = windSpeed,
+         RH_Avg = outHumidity,
+         AirT_C_Avg = outTemp) 
+
+TP_Weewx_clean<- TP_Weewx_clean%>%
+    # convert rain units from inches to millimeter 
+  mutate(rain = rain*25.4) %>% 
+  # convert windSpeed units from miles per hour to meters per second
+  mutate(windSpeed = windSpeed*0.44704) %>%
+  # convert temperature units from Fahrenheit to Celsius
+  mutate(outTemp = (outTemp-32) * (5/9)) %>% 
+  # rename the columns selected to match CR800 tables
+  rename(Rain_mm_Tot = rain,
+         WS_ms_Avg = windSpeed,
+         RH_Avg = outHumidity,
+         AirT_C_Avg = outTemp) 
+
+```
+
+
+```{r}
+#Combine weewx and CR 800 for TP and EB sites.
+TP_clean <- full_join(combined_data_TP,TP_Weewx_clean, by = c('date', 'time')) %>% 
+  mutate(Station = 'Tidepool') %>% 
+  arrange(date, time)
+
+
+EB_clean <- full_join(combined_data_EB,EB_Weewx_clean, by = c('date', 'time')) %>% 
+  mutate(Station = 'Event Bluff') %>% 
+  arrange(date, time)
+
+
+rm(combined_data_EB, combined_data_TP, EB_Weewx_clean, TP_Weewx_clean, TP_Weewx, EB_Weewx)
+```
+
+
+```{r}
+combined_data_SB<- combined_data_SB%>%
+  mutate(Station = "Spicy Bunker")
+
+combined_data_NN<- combined_data_NN%>%
+  mutate(Station = "New New")
+
+
+NN_Clean <- combined_data_NN%>%
+  select(-SlrFD_W_Avg, -SlrFD_W_Std, -Strikes_Tot, -Dist_km_Avg, -Dist_km_Std, -WS_ms_Std, -WindDir_D1_WVT, -AirT_C_Std, -VP_mbar_Avg, -VP_mbar_Std, -BP_mbar_Std, -RH_Std, -RHT_C_Avg, -RHT_C_Std, -TiltNS_deg_Avg, -TiltNS_deg_Std, -TiltWE_deg_Avg, -TiltWE_deg_Std, -SlrTF_MJ_Tot)
+
+SB_Clean<- combined_data_SB%>%
+    select(-SlrFD_W_Avg, -SlrFD_W_Std, -Strikes_Tot, -Dist_km_Avg, -Dist_km_Std, -WS_ms_Std, -WindDir_D1_WVT, -AirT_C_Std, -VP_mbar_Avg, -VP_mbar_Std, -BP_mbar_Std, -RH_Std, -RHT_C_Avg, -RHT_C_Std, -TiltNS_deg_Avg, -TiltNS_deg_Std, -TiltWE_deg_Avg, -TiltWE_deg_Std, -SlrTF_MJ_Tot)
+
+TP_clean<- TP_clean%>%
+  select(-windGustDir)
+
+EB_clean<- EB_clean%>%
+  select(-windGustDir)
+
+
+TP_clean<- TP_clean%>%
+  mutate(BP_mbar_Avg = barometer_atm*1013.25)%>%
+  select(-barometer_atm)
+
+EB_clean<- EB_clean%>%
+  mutate(BP_mbar_Avg = barometer_atm*1013.25)%>%
+  select(-barometer_atm)
+
+all_fog_station<- bind_rows(TP_clean, SB_Clean, NN_Clean, EB_clean)
+```
+
+ 
+```{r}
+write.csv(all_fog_station, "./Data/PROCESSED/all_fog_station_data.csv")
+```
+
