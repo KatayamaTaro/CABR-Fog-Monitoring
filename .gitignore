@@ -7,6 +7,4 @@
 .RDataTmp
 .Rproj.user
 
-*.avi
-*.tls
-Data/ARCHIVE/
+Data/
