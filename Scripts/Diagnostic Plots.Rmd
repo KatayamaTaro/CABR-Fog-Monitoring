@@ -141,7 +141,6 @@ print(p3)
 ```
 
 ```{r}
-
 # Assuming combined_fog_data is already loaded
 # STEP 1: Quality Control on Individual Sensors FIRST
 df_qc <- combined_fog_data %>%
@@ -240,7 +239,10 @@ complete_days <- daily_fog_hours_all %>%
 
 daily_fog_hours_complete <- daily_fog_hours_all %>%
   filter(date_only %in% complete_days)
+```
 
+
+```{r}
 # Display data availability summary
 cat("Data Availability Summary:\n")
 cat("All available data:", nrow(daily_fog_hours_all), "station-days\n")
