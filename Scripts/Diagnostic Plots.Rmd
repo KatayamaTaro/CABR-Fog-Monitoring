@@ -237,6 +237,12 @@ complete_days <- daily_fog_hours_all %>%
 
 daily_fog_hours_complete <- daily_fog_hours_all %>%
   filter(date_only %in% complete_days)
+
+
+df_clean_all_four_data<- df_clean%>%
+  filter(date_only %in% complete_days)
+
+
 ```
 
 ```{r}
@@ -364,7 +370,7 @@ intensity_comparison <- daily_fog_hours_complete %>%
   group_by(Station) %>%
   mutate(percentage = round((count / sum(count)) * 100, 1))
 
-intensity_plot <- ggplot(intensity_comparison, aes(x = Station, y = percentage, fill = fog_intensity)) +
+fog_hours2 <- ggplot(intensity_comparison, aes(x = Station, y = percentage, fill = fog_intensity)) +
   geom_col(position = "stack", alpha = 0.8) +
   scale_fill_brewer(type = "seq", palette = "Blues", name = "Fog Intensity") +
   labs(
@@ -385,11 +391,32 @@ intensity_plot <- ggplot(intensity_comparison, aes(x = Station, y = percentage, 
     size = 4, color = "orange"
   )
 
-print(intensity_plot)
+print(fog_hours2)
 ```
 
 ```{r}
+thresholds<- seq(0, 1000, by = 50)
 
+
+df_threshold<- df_clean_all_four_data%>%
+  mutate(
+    wetness_bin = thresholds[findInterval(avg_leaf_wetness_QC, thresholds, all.inside = TRUE)]
+  )%>%
+  group_by(Station, wetness_bin)%>%
+  tally(name = "count")%>%
+  arrange(Station, wetness_bin)%>%
+  filter(wetness_bin >=400)
+
+
+# Plot: grouped bar chart
+ggplot(df_threshold, aes(x = factor(wetness_bin), y = count, fill = Station)) +
+  geom_col(position = "dodge") +
+  labs(
+    x = "mV (Wetness)",
+    y = "Tally",
+    title = "Tally of mV per Station"
+  ) +
+  theme_minimal()
 ```
 
 
