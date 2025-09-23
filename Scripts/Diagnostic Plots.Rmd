@@ -223,9 +223,7 @@ daily_fog_hours_all <- df_clean %>%
     fog_hours = sum(is_fog_QC, na.rm = TRUE) / 6,  # Assuming 10-minute intervals (6 per hour)
     total_observations = n(),
     .groups = 'drop'
-  ) %>%
-  # Only keep days with at least 80% data coverage
-  filter(total_observations >= 115)  # At least 115 out of 144 possible 10-min intervals
+  )
 
 # Option 1: All available data (what we calculated above)
 daily_fog_hours <- daily_fog_hours_all
@@ -239,6 +237,159 @@ complete_days <- daily_fog_hours_all %>%
 
 daily_fog_hours_complete <- daily_fog_hours_all %>%
   filter(date_only %in% complete_days)
+```
+
+```{r}
+# 1. BOXPLOT: Distribution of fog hours per day across stations
+boxplot_fog_hours <- ggplot(daily_fog_hours_complete, aes(x = Station, y = fog_hours, fill = Side)) +
+  geom_boxplot(alpha = 0.7, outlier.alpha = 0.5) +
+  scale_fill_manual(
+    values = c("Pacific Side" = "#2E86AB", "Bayside" = "#F24236"),
+    name = "Location"
+  ) +
+  labs(
+    title = "Distribution of Daily Fog Hours by Station",
+    x = "Station",
+    y = "Fog Hours per Day",
+    subtitle = "Shows range and distribution of fog duration"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "bottom"
+  )
+
+print(boxplot_fog_hours)
+
+# 2. VIOLIN PLOT: Better shows distribution shape
+violin_fog_hours <- ggplot(daily_fog_hours_complete, aes(x = Station, y = fog_hours, fill = Side)) +
+  geom_violin(alpha = 0.7, trim = FALSE) +
+  geom_boxplot(width = 0.2, alpha = 0.8, outlier.size = 0.5) +
+  scale_fill_manual(
+    values = c("Pacific Side" = "#2E86AB", "Bayside" = "#F24236"),
+    name = "Location"
+  ) +
+  labs(
+    title = "Distribution Shape of Daily Fog Hours by Station",
+    x = "Station", 
+    y = "Fog Hours per Day",
+    subtitle = "Violin plots show probability density; boxplots show quartiles"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "bottom"
+  )
+
+print(violin_fog_hours)
+
+# 3. HISTOGRAM/DENSITY: Compare distributions side by side
+density_fog_hours <- ggplot(daily_fog_hours_complete, aes(x = fog_hours, fill = Station)) +
+  geom_histogram(alpha = 0.6, bins = 30, position = "identity") +
+  facet_wrap(~ Station, scales = "fixed") +
+  scale_fill_brewer(type = "qual", palette = "Set2") +
+  labs(
+    title = "Distribution of Fog Hours by Station",
+    x = "Fog Hours per Day",
+    y = "Number of Days",
+    subtitle = "Histograms show frequency of different fog durations"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    legend.position = "none"
+  )
+
+print(density_fog_hours)
+
+# 4. SUMMARY STATISTICS TABLE
+summary_stats <- daily_fog_hours_complete %>%
+  group_by(Station, Side, Elevation) %>%
+  summarise(
+    n_days = n(),
+    mean_fog_hours = round(mean(fog_hours, na.rm = TRUE), 2),
+    median_fog_hours = round(median(fog_hours, na.rm = TRUE), 2),
+    sd_fog_hours = round(sd(fog_hours, na.rm = TRUE), 2),
+    min_fog_hours = round(min(fog_hours, na.rm = TRUE), 2),
+    max_fog_hours = round(max(fog_hours, na.rm = TRUE), 2),
+    q25 = round(quantile(fog_hours, 0.25, na.rm = TRUE), 2),
+    q75 = round(quantile(fog_hours, 0.75, na.rm = TRUE), 2),
+    days_with_fog = sum(fog_hours > 0, na.rm = TRUE),
+    percent_fog_days = round((days_with_fog / n_days) * 100, 1),
+    .groups = 'drop'
+  ) %>%
+  arrange(desc(mean_fog_hours))
+
+cat("SUMMARY STATISTICS: Fog Hours by Station\n")
+cat("========================================\n")
+print(summary_stats)
+
+# 5. RIDGELINE PLOT (if ggridges available)
+# Uncomment if you have ggridges installed
+# library(ggridges)
+# 
+# ridgeline_fog_hours <- ggplot(daily_fog_hours_complete, aes(x = fog_hours, y = Station, fill = Side)) +
+#   geom_density_ridges(alpha = 0.7, scale = 2) +
+#   scale_fill_manual(
+#     values = c("Pacific Side" = "#2E86AB", "Bayside" = "#F24236"),
+#     name = "Location"
+#   ) +
+#   labs(
+#     title = "Fog Hour Distributions by Station",
+#     x = "Fog Hours per Day",
+#     y = "Station"
+#   ) +
+#   theme_minimal()
+# 
+# print(ridgeline_fog_hours)
+
+# 6. COMPARISON BY FOG INTENSITY CATEGORIES
+intensity_comparison <- daily_fog_hours_complete %>%
+  mutate(
+    fog_intensity = case_when(
+      fog_hours == 0 ~ "No fog",
+      fog_hours > 0 & fog_hours <= 2 ~ "Light fog (0-2h)",
+      fog_hours > 2 & fog_hours <= 6 ~ "Moderate fog (2-6h)", 
+      fog_hours > 6 & fog_hours <= 12 ~ "Heavy fog (6-12h)",
+      fog_hours > 12 ~ "Persistent fog (>12h)"
+    ),
+    fog_intensity = factor(fog_intensity, levels = c("No fog", "Light fog (0-2h)", 
+                                                   "Moderate fog (2-6h)", "Heavy fog (6-12h)", 
+                                                   "Persistent fog (>12h)"))
+  ) %>%
+  group_by(Station, Side, fog_intensity) %>%
+  summarise(count = n(), .groups = 'drop') %>%
+  group_by(Station) %>%
+  mutate(percentage = round((count / sum(count)) * 100, 1))
+
+intensity_plot <- ggplot(intensity_comparison, aes(x = Station, y = percentage, fill = fog_intensity)) +
+  geom_col(position = "stack", alpha = 0.8) +
+  scale_fill_brewer(type = "seq", palette = "Blues", name = "Fog Intensity") +
+  labs(
+    title = "Fog Intensity Distribution by Station",
+    x = "Station",
+    y = "Percentage of Days (%)",
+    subtitle = "Shows proportion of days in each fog intensity category"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "bottom"
+  ) +
+  geom_text(
+    aes(label = ifelse(percentage > 3, paste0(percentage, "%"), "")),
+    position = position_stack(vjust = 0.5),
+    size = 4, color = "orange"
+  )
+
+print(intensity_plot)
+```
+
+```{r}
+
 ```
 
 
