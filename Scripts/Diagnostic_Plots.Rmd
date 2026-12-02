@@ -14,7 +14,7 @@ library(gridExtra)
 
 ```{r settings}
 # Analysis settings, kept in one place so they are easy to change
-fog_threshold_mV   <- 350   # mean QC'd leaf wetness above this (and no rain) = fog
+fog_threshold_mV   <- 335.9  # mean QC'd leaf wetness above this (and no rain) = fog
 obs_per_hour       <- 6       # 10-minute logging interval
 min_obs_per_day    <- 120     # need ~83% of the 144 daily records for a station-day to count
 min_temp_obs_day   <- 72      # temperature plots: need at least 12 h of records
@@ -607,7 +607,7 @@ print(fog_patterns)
 combined_plot <- grid.arrange(p_median, p_box, ncol = 1, heights = c(1, 1.2))
 
 # Save plots if desired
-# ggsave("median_fog_hours.png", p_median, width = 10, height = 6, dpi = 300)
-# ggsave("fog_hours_boxplot.png", p_box, width = 10, height = 6, dpi = 300)
-# ggsave("combined_fog_analysis.png", combined_plot, width = 10, height = 12, dpi = 300)
+ggsave("./Plots/median_fog_hours.png", p_median, width = 10, height = 6, dpi = 300)
+ggsave("fog_hours_boxplot.png", p_box, width = 10, height = 6, dpi = 300)
+ggsave("combined_fog_analysis.png", combined_plot, width = 10, height = 12, dpi = 300)
 ```
