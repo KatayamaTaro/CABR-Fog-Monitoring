@@ -608,6 +608,6 @@ combined_plot <- grid.arrange(p_median, p_box, ncol = 1, heights = c(1, 1.2))
 
 # Save plots if desired
 ggsave("./Plots/median_fog_hours.png", p_median, width = 10, height = 6, dpi = 300)
-ggsave("fog_hours_boxplot.png", p_box, width = 10, height = 6, dpi = 300)
-ggsave("combined_fog_analysis.png", combined_plot, width = 10, height = 12, dpi = 300)
+ggsave("./Plots/fog_hours_boxplot.png", p_box, width = 10, height = 6, dpi = 300)
+ggsave("./Plots/combined_fog_analysis.png", combined_plot, width = 10, height = 12, dpi = 300)
 ```
