@@ -1,0 +1,190 @@
+---
+title: "Fog station data: .dat to combined dataset"
+output: html_document
+editor_options: 
+  chunk_output_type: console
+---
+
+Workflow: drop new CR800 `.dat` files (and the latest weewx export) into `Data/RAW/`, 
+then knit or run all chunks. Nothing needs to be edited per download.
+
+* CR800 files: every `YYYYMMDD_CR800Series_FogTable_XX.dat` (or without the underscore, any capitalization of "FogTable") is found, 
+  assigned to a site from the two letter code, cleaned, and stacked.
+* weewx files: for EB and TP, the most recent `YYYYMMDD_weewx_XX.csv` is used and joined to the CR800 data.
+* Output: one CSV with all four stations.
+
+```{r setup, message=FALSE}
+library(tidyverse)
+library(lubridate)
+```
+
+## Settings (only section you should ever need to touch)
+
+```{r config}
+raw_dir  <- "./Data/RAW/"
+out_dir  <- "./Data/PROCESSED/"
+out_file <- file.path(out_dir, "all_fog_station_data.csv")
+
+# site code (as it appears in the file name) = station name
+stations <- c(EB = "Event Bluff", TP = "Tidepool", NN = "New New", SB = "Spicy Bunker")
+
+# Sites that also have a weewx weather station export, and the time zone the UNIX timestamps are converted to.
+# The CR800 clocks are local, so weewx is converted to local time as well so the join on date and time lines up.
+weewx_tz <- c(EB = "US/Pacific", TP = "US/Pacific")
+
+# Number of leading weewx rows to discard (same as the original slice(-(1:10)))
+weewx_skip_rows <- 10
+
+# Columns dropped from the New New and Spicy Bunker CR800 data only (same list as the original script)
+cr800_drop_sites <- c("NN", "SB")
+cr800_drop_cols <- c("SlrFD_W_Avg", "SlrFD_W_Std", "Strikes_Tot", "Dist_km_Avg", "Dist_km_Std",
+                     "WS_ms_Std", "WindDir_D1_WVT", "AirT_C_Std", "VP_mbar_Avg", "VP_mbar_Std",
+                     "BP_mbar_Std", "RH_Std", "RHT_C_Avg", "RHT_C_Std", "TiltNS_deg_Avg",
+                     "TiltNS_deg_Std", "TiltWE_deg_Avg", "TiltWE_deg_Std", "SlrTF_MJ_Tot")
+```
+
+## Functions
+
+```{r functions}
+# ---- CR800 -----------------------------------------------------------------
+
+# Read a raw .dat file directly (no intermediate CSV).
+# Line 1 = logger metadata (skipped), line 2 = column names, lines 3 and 4 = units and processing type (dropped).
+read_cr800 <- function(path) {
+  read_csv(path, skip = 1, col_types = cols(.default = col_character()),
+           na = character(), progress = FALSE, show_col_types = FALSE) %>%
+    slice(-(1:2))
+}
+
+# Split TIMESTAMP into date and time, convert values to numeric, drop empty columns and duplicates
+clean_cr800 <- function(df) {
+  df %>%
+    mutate(datetime = parse_date_time(TIMESTAMP, orders = c("Ymd HMS", "Ymd HM"), tz = "UTC", quiet = TRUE)) %>%
+    filter(!is.na(datetime)) %>%
+    mutate(date = as.Date(datetime),
+           time = format(datetime, "%H:%M:%S")) %>%
+    select(-datetime, -any_of(c("TIMESTAMP", "RECORD", "Invalid_Wind_Tot"))) %>%
+    mutate(across(-c(date, time), ~ suppressWarnings(as.numeric(na_if(.x, "NAN"))))) %>%
+    select(where(~ !all(is.na(.x)))) %>%
+    relocate(date, time) %>%
+    distinct() %>%
+    arrange(date, time)
+}
+
+# ---- weewx -----------------------------------------------------------------
+
+# Most recent weewx export for a site, or NULL if none exists
+find_weewx <- function(site) {
+  files <- list.files(raw_dir, pattern = paste0("^\\d{8}_?weewx_", site, "\\.csv$"),
+                      ignore.case = TRUE, full.names = TRUE)
+  if (length(files) == 0) return(NULL)
+  dates <- ymd(substr(basename(files), 1, 8))
+  files[which.max(dates)]
+}
+
+# Read a weewx export and convert to the same names and units as the CR800 tables
+clean_weewx <- function(path, tz, skip_rows) {
+  read_csv(path, progress = FALSE, show_col_types = FALSE) %>%
+    slice(-seq_len(skip_rows)) %>%
+    mutate(datetime = as.POSIXct(dateTime, origin = "1970-01-01", tz = tz),
+           date = as.Date(datetime, tz = tz),
+           time = format(datetime, "%H:%M:%S", tz = tz)) %>%
+    transmute(date, time,
+              Rain_mm_Tot = rain * 25.4,                 # inches to mm
+              WS_ms_Avg   = windSpeed * 0.44704,         # mph to m/s
+              AirT_C_Avg  = (outTemp - 32) * (5 / 9),    # F to C
+              RH_Avg      = outHumidity,
+              BP_mbar_Avg = barometer / 29.92 * 1013.25) %>%  # inHg to atm to mbar
+    distinct(date, time, .keep_all = TRUE) %>%
+    arrange(date, time)
+}
+
+# Join weewx to CR800. If a column exists in both, the CR800 value is used and weewx fills gaps.
+join_weewx <- function(cr, wx) {
+  overlap <- intersect(setdiff(names(cr), c("date", "time")), setdiff(names(wx), c("date", "time")))
+  out <- full_join(cr, wx, by = c("date", "time"), suffix = c("", ".wx"))
+  for (col in overlap) {
+    out[[col]] <- coalesce(out[[col]], out[[paste0(col, ".wx")]])
+    out[[paste0(col, ".wx")]] <- NULL
+  }
+  out
+}
+```
+
+## Find files
+
+```{r find-files}
+# Index every CR800 .dat file in the raw folder and parse site and download date from the file name
+name_pattern <- "^(\\d{8})_?CR800Series_FogTable_([A-Za-z]{2})\\.dat$"
+
+dat_index <- tibble(path = list.files(raw_dir, pattern = "\\.dat$", full.names = TRUE)) %>%
+  mutate(file = basename(path),
+         site = toupper(str_match(file, regex(name_pattern, ignore_case = TRUE))[, 3]),
+         file_date = ymd(str_match(file, regex(name_pattern, ignore_case = TRUE))[, 2]))
+
+unmatched <- dat_index %>% filter(is.na(site) | !site %in% names(stations))
+if (nrow(unmatched) > 0) {
+  warning("Ignoring .dat files that do not match a known site/naming pattern:\n",
+          paste(unmatched$file, collapse = "\n"))
+}
+
+dat_index <- dat_index %>%
+  filter(site %in% names(stations)) %>%
+  arrange(site, file_date)
+
+dat_index %>% count(site, name = "n_files")
+```
+
+## Build each station and combine
+
+```{r build}
+build_station <- function(site) {
+  files <- dat_index %>% filter(site == !!site) %>% pull(path)
+  if (length(files) == 0) return(NULL)
+
+  # Stack every download for the site; overlapping downloads collapse to one row per date and time
+  cr <- files %>%
+    map(~ clean_cr800(read_cr800(.x))) %>%
+    bind_rows() %>%
+    distinct(date, time, .keep_all = TRUE) %>%
+    arrange(date, time)
+
+  if (site %in% cr800_drop_sites) cr <- cr %>% select(-any_of(cr800_drop_cols))
+
+  # Add weewx data where available
+  if (site %in% names(weewx_tz)) {
+    wx_file <- find_weewx(site)
+    if (is.null(wx_file)) {
+      message(site, ": no weewx file found, CR800 data only")
+    } else {
+      message(site, ": joining weewx file ", basename(wx_file))
+      cr <- join_weewx(cr, clean_weewx(wx_file, tz = weewx_tz[[site]], skip_rows = weewx_skip_rows))
+    }
+  }
+
+  cr %>%
+    mutate(Station = stations[[site]]) %>%
+    arrange(date, time)
+}
+
+all_fog_station <- map(names(stations), build_station) %>%
+  bind_rows() %>%
+  relocate(Station, date, time)
+```
+
+## Checks and save
+
+```{r checks}
+# Files per site, row counts, date coverage
+all_fog_station %>%
+  group_by(Station) %>%
+  summarise(rows = n(), first_date = min(date), last_date = max(date), .groups = "drop")
+
+# Should be zero
+sum(duplicated(all_fog_station[, c("Station", "date", "time")]))
+```
+
+```{r save}
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+write_csv(all_fog_station, out_file)
+```

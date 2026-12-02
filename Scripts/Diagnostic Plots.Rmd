@@ -141,50 +141,26 @@ print(p3)
 ```
 
 ```{r}
-# Assuming combined_fog_data is already loaded
-# STEP 1: Quality Control on Individual Sensors FIRST
+med3 <- function(x, y, z) pmax(pmin(x, y), pmin(pmax(x, y), z))
+
 df_qc <- combined_fog_data %>%
-  # Keep only complete observations
-  filter(
-    !is.na(LWmV_17ft_Avg), !is.na(LWmV_50ft_Avg), !is.na(LWmV_66ft_Avg),
-    !is.na(Rain_mm_Tot), !is.na(Station)
-  ) %>%
-  # Apply QC to each row
-  rowwise() %>%
+  filter(!is.na(LWmV_17ft_Avg), !is.na(LWmV_50ft_Avg), !is.na(LWmV_66ft_Avg),
+         !is.na(Rain_mm_Tot), !is.na(Station)) %>%
   mutate(
-    # Get the three sensor values as a vector
-    sensors = list(c(LWmV_17ft_Avg, LWmV_50ft_Avg, LWmV_66ft_Avg)),
-    
-    # Calculate robust statistics
-    sensor_median = median(sensors[[1]]),
-    sensor_mad = mad(sensors[[1]], constant = 1.4826),
-    
-    # Set minimum threshold to avoid overly sensitive detection
+    sensor_median = med3(LWmV_17ft_Avg, LWmV_50ft_Avg, LWmV_66ft_Avg),
+    sensor_mad = 1.4826 * med3(abs(LWmV_17ft_Avg - sensor_median),
+                               abs(LWmV_50ft_Avg - sensor_median),
+                               abs(LWmV_66ft_Avg - sensor_median)),
     mad_threshold = pmax(sensor_mad * 2.5, 100),
-    
-    # For each sensor, compare against the other two sensors
-    other_17ft = median(c(LWmV_50ft_Avg, LWmV_66ft_Avg)),
-    other_50ft = median(c(LWmV_17ft_Avg, LWmV_66ft_Avg)), 
-    other_66ft = median(c(LWmV_17ft_Avg, LWmV_50ft_Avg)),
-    
-    # Flag outliers: sensor deviates too much from the other two
-    flag_17ft = abs(LWmV_17ft_Avg - other_17ft) > mad_threshold,
-    flag_50ft = abs(LWmV_50ft_Avg - other_50ft) > mad_threshold,
-    flag_66ft = abs(LWmV_66ft_Avg - other_66ft) > mad_threshold,
-    
-    # Clean the sensor values (set flagged values to NA)
+    flag_17ft = abs(LWmV_17ft_Avg - sensor_median) > mad_threshold,
+    flag_50ft = abs(LWmV_50ft_Avg - sensor_median) > mad_threshold,
+    flag_66ft = abs(LWmV_66ft_Avg - sensor_median) > mad_threshold,
     LWmV_17ft_QC = ifelse(flag_17ft, NA, LWmV_17ft_Avg),
     LWmV_50ft_QC = ifelse(flag_50ft, NA, LWmV_50ft_Avg),
     LWmV_66ft_QC = ifelse(flag_66ft, NA, LWmV_66ft_Avg),
-    
-    # Count how many sensors passed QC
-    n_valid_sensors = sum(!is.na(c(LWmV_17ft_QC, LWmV_50ft_QC, LWmV_66ft_QC))),
-    
-    # Track which sensors were flagged
+    n_valid_sensors = (!is.na(LWmV_17ft_QC)) + (!is.na(LWmV_50ft_QC)) + (!is.na(LWmV_66ft_QC)),
     any_flags = flag_17ft | flag_50ft | flag_66ft
   ) %>%
-  ungroup() %>%
-  # Only keep observations with at least 2 good sensors
   filter(n_valid_sensors >= 2)
 
 # STEP 2: Calculate Mean from QC'd Sensors and Define Fog

@@ -149,8 +149,8 @@ cat("Total files found:", length(matching_files), "\n")
 
 ```{r setup, include=FALSE}
 #read in most recent weewx files
-EB_weewx<- read.csv("./Data/RAW/20250814_weewx_EB.csv")
-TP_weewx<- read.csv("./Data/Raw/20250818_weewx_TP.csv")
+EB_weewx<- read.csv("./Data/RAW/20261014weewx_EB.csv")
+TP_weewx<- read.csv("./Data/RAW/20261014weewx_TP.csv")
 
 #minimal cleaning of data and pulling all relevant columns
 #note time is in UNIX time, so we are converting to as.date. Will create two date columns, one that sorts as the YYYY-MM-DD and one that breaks it down to every 10 min (this one will be in POSIXct time)

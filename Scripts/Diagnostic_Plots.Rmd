@@ -1,0 +1,613 @@
+---
+title: "Diagnostic plots"
+output: html_document
+date: "2026-12-02"
+editor_options:
+  chunk_output_type: console
+---
+
+```{r setup}
+# tidyverse loads ggplot2, dplyr, tidyr, lubridate
+library(tidyverse)
+library(gridExtra)
+```
+
+```{r settings}
+# Analysis settings, kept in one place so they are easy to change
+fog_threshold_mV   <- 350   # mean QC'd leaf wetness above this (and no rain) = fog
+obs_per_hour       <- 6       # 10-minute logging interval
+min_obs_per_day    <- 120     # need ~83% of the 144 daily records for a station-day to count
+min_temp_obs_day   <- 72      # temperature plots: need at least 12 h of records
+station_levels     <- c("Tidepool", "New New", "Event Bluff", "Spicy Bunker")
+```
+
+```{r read-data}
+combined_fog_data <- read.csv("./Data/PROCESSED/all_fog_station_data.csv") %>%
+  select(-any_of("X"))   # drops the row-name column written by write.csv
+```
+
+```{r sanity-check}
+# Quick look at what was loaded, so upstream problems show up before any plotting
+raw_summary <- combined_fog_data %>%
+  group_by(Station) %>%
+  summarise(
+    n_rows       = n(),
+    first_date   = min(as.Date(date)),
+    last_date    = max(as.Date(date)),
+    pct_na_airT  = round(100 * mean(is.na(AirT_C_Avg)), 1),
+    pct_na_LW17  = round(100 * mean(is.na(LWmV_17ft_Avg)), 1),
+    pct_na_LW50  = round(100 * mean(is.na(LWmV_50ft_Avg)), 1),
+    pct_na_LW66  = round(100 * mean(is.na(LWmV_66ft_Avg)), 1),
+    pct_na_rain  = round(100 * mean(is.na(Rain_mm_Tot)), 1),
+    .groups = "drop"
+  )
+print(raw_summary)
+
+# .x / .y columns would mean the weewx and CR800 tables clashed in the join
+suffix_cols <- grep("\\.(x|y)$", names(combined_fog_data), value = TRUE)
+if (length(suffix_cols) > 0) {
+  warning("Columns with join suffixes found: ", paste(suffix_cols, collapse = ", "))
+}
+```
+
+```{r temperature-prep}
+# Temperature data is filtered into its own object so the fog analysis below
+# keeps every row (rows with missing air temp are still valid for leaf wetness)
+temp_data <- combined_fog_data %>%
+  mutate(
+    datetime = ymd_hms(paste(date, time), tz = "UTC"),
+    date     = as.Date(date),
+    Station  = as.factor(Station)
+  ) %>%
+  filter(
+    !is.na(AirT_C_Avg),
+    AirT_C_Avg >= -10,   # remove unreasonably low temps (adjust as needed)
+    AirT_C_Avg <= 60     # remove unreasonably high temps (adjust as needed)
+  )
+
+daily_summary <- temp_data %>%
+  group_by(Station, date) %>%
+  summarise(
+    daily_avg = mean(AirT_C_Avg, na.rm = TRUE),
+    daily_min = min(AirT_C_Avg, na.rm = TRUE),
+    daily_max = max(AirT_C_Avg, na.rm = TRUE),
+    n_obs = n(),
+    .groups = "drop"
+  ) %>%
+  filter(n_obs >= min_temp_obs_day)
+```
+
+```{r temperature-plots}
+p_temp_all <- ggplot(daily_summary, aes(x = date, y = daily_avg, color = Station)) +
+  geom_line(alpha = 0.7, linewidth = 0.5) +
+  geom_smooth(method = "loess", span = 0.1, se = FALSE, linewidth = 1.2) +
+  labs(
+    title = "Daily Average Air Temperature by Station",
+    subtitle = "Smoothed trend lines show seasonal patterns",
+    x = "Date",
+    y = "Daily Average Air Temperature (°C)",
+    color = "Station"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    plot.subtitle = element_text(size = 12, color = "gray60"),
+    legend.position = "bottom",
+    panel.grid.minor = element_blank(),
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  ) +
+  scale_x_date(date_breaks = "3 months", date_labels = "%Y-%m") +
+  scale_color_brewer(type = "qual", palette = "Set2")
+
+print(p_temp_all)
+
+# Break lines wherever a station has a gap longer than 7 days
+daily_summary_gaps <- daily_summary %>%
+  arrange(Station, date) %>%
+  group_by(Station) %>%
+  mutate(
+    days_diff = c(0, diff(as.numeric(date))),
+    gap_group = cumsum(days_diff > 7)
+  ) %>%
+  ungroup() %>%
+  mutate(segment_id = paste(Station, gap_group, sep = "_")) %>%
+  group_by(segment_id) %>%
+  mutate(segment_n = n()) %>%
+  ungroup()
+
+p_temp_station <- ggplot(daily_summary_gaps, aes(x = date, y = daily_avg)) +
+  geom_line(aes(group = segment_id), color = "steelblue", alpha = 0.6, linewidth = 0.3) +
+  # Smooth each continuous segment separately; skip very short segments, where loess fails
+  geom_smooth(
+    data = function(d) d %>% filter(segment_n >= 10),
+    aes(group = segment_id),
+    method = "loess", span = 0.2, se = FALSE,
+    color = "red", linewidth = 0.8, alpha = 0.7
+  ) +
+  facet_wrap(~Station, scales = "free_y", ncol = 2) +
+  labs(
+    title = "Daily Average Air Temperature Trends by Station",
+    subtitle = "Daily means with a loess smooth fit separately to each continuous segment",
+    x = "Date",
+    y = "Daily Avg Temp (°C)"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    plot.subtitle = element_text(size = 12, color = "gray60"),
+    strip.text = element_text(face = "bold", size = 10),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+    panel.grid.minor = element_blank()
+  ) +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y")
+
+print(p_temp_station)
+```
+
+```{r sensor-qc}
+# STEP 1: Quality control on the three leaf wetness sensors.
+# Each sensor is compared with the median of all three in that record, so a single
+# bad sensor is flagged on its own and the two good sensors are kept.
+
+# Median of three values, vectorized (much faster than rowwise())
+med3 <- function(x, y, z) pmax(pmin(x, y), pmin(pmax(x, y), z))
+
+df_input <- combined_fog_data %>%
+  filter(
+    !is.na(LWmV_17ft_Avg), !is.na(LWmV_50ft_Avg), !is.na(LWmV_66ft_Avg),
+    !is.na(Rain_mm_Tot), !is.na(Station)
+  )
+
+df_qc <- df_input %>%
+  mutate(
+    sensor_median = med3(LWmV_17ft_Avg, LWmV_50ft_Avg, LWmV_66ft_Avg),
+    sensor_mad = 1.4826 * med3(
+      abs(LWmV_17ft_Avg - sensor_median),
+      abs(LWmV_50ft_Avg - sensor_median),
+      abs(LWmV_66ft_Avg - sensor_median)
+    ),
+    # Minimum threshold avoids overly sensitive detection when sensors agree closely
+    mad_threshold = pmax(sensor_mad * 2.5, 100),
+
+    flag_17ft = abs(LWmV_17ft_Avg - sensor_median) > mad_threshold,
+    flag_50ft = abs(LWmV_50ft_Avg - sensor_median) > mad_threshold,
+    flag_66ft = abs(LWmV_66ft_Avg - sensor_median) > mad_threshold,
+
+    # Flagged values are set to NA
+    LWmV_17ft_QC = ifelse(flag_17ft, NA, LWmV_17ft_Avg),
+    LWmV_50ft_QC = ifelse(flag_50ft, NA, LWmV_50ft_Avg),
+    LWmV_66ft_QC = ifelse(flag_66ft, NA, LWmV_66ft_Avg),
+
+    n_valid_sensors = (!is.na(LWmV_17ft_QC)) + (!is.na(LWmV_50ft_QC)) + (!is.na(LWmV_66ft_QC)),
+    any_flags = flag_17ft | flag_50ft | flag_66ft
+  ) %>%
+  filter(n_valid_sensors >= 2)
+
+# How much did QC remove, by station?
+qc_report <- df_input %>%
+  count(Station, name = "rows_complete_inputs") %>%
+  left_join(
+    df_qc %>%
+      group_by(Station) %>%
+      summarise(
+        rows_after_QC = n(),
+        pct_rows_with_flag = round(100 * mean(any_flags), 2),
+        .groups = "drop"
+      ),
+    by = "Station"
+  ) %>%
+  mutate(pct_rows_dropped = round(100 * (1 - rows_after_QC / rows_complete_inputs), 2))
+
+cat("Sensor QC summary:\n")
+print(qc_report)
+```
+
+```{r define-fog}
+# STEP 2: Average the QC'd sensors and define fog
+df_clean <- df_qc %>%
+  mutate(
+    avg_leaf_wetness_QC = rowMeans(
+      across(c(LWmV_17ft_QC, LWmV_50ft_QC, LWmV_66ft_QC)), na.rm = TRUE
+    ),
+    is_fog_QC = avg_leaf_wetness_QC > fog_threshold_mV & Rain_mm_Tot == 0,
+
+    Station = factor(Station, levels = station_levels),
+    Side = ifelse(Station == "Spicy Bunker", "Bayside", "Pacific Side"),
+    Elevation = case_when(
+      Station == "Tidepool"     ~ "Low",
+      Station == "New New"      ~ "Medium",
+      Station == "Event Bluff"  ~ "High",
+      Station == "Spicy Bunker" ~ "Bayside"
+    ),
+    Elevation = factor(Elevation, levels = c("Low", "Medium", "High", "Bayside")),
+
+    # Date and time handling (UTC is used only so nothing shifts for daylight saving)
+    date_only = as.Date(date),
+    datetime  = ymd_hms(paste(date, time), tz = "UTC"),
+    hour  = hour(datetime),
+    month = month(date_only),
+    year  = year(date_only)
+  )
+
+# Catch station names that do not match station_levels
+stopifnot(!anyNA(df_clean$Station))
+```
+
+```{r daily-fog-hours}
+# STEP 3: Daily fog hours. Station-days with too few records are dropped, because
+# fog_hours is a count of fog records and gaps would otherwise bias it low.
+daily_fog_hours_all <- df_clean %>%
+  group_by(Station, date_only, Side, Elevation) %>%
+  summarise(
+    fog_hours = sum(is_fog_QC, na.rm = TRUE) / obs_per_hour,
+    total_observations = n(),
+    .groups = "drop"
+  ) %>%
+  filter(total_observations >= min_obs_per_day)
+
+# Only days where ALL four stations have adequate data
+complete_days <- daily_fog_hours_all %>%
+  group_by(date_only) %>%
+  summarise(n_stations = n_distinct(Station), .groups = "drop") %>%
+  filter(n_stations == 4) %>%
+  pull(date_only)
+
+daily_fog_hours_complete <- daily_fog_hours_all %>%
+  filter(date_only %in% complete_days)
+
+df_clean_all_four_data <- df_clean %>%
+  filter(date_only %in% complete_days)
+```
+
+```{r distribution-plots}
+# 1. Boxplot: distribution of fog hours per day across stations
+boxplot_fog_hours <- ggplot(daily_fog_hours_complete, aes(x = Station, y = fog_hours, fill = Side)) +
+  geom_boxplot(alpha = 0.7, outlier.alpha = 0.5) +
+  scale_fill_manual(
+    values = c("Pacific Side" = "#2E86AB", "Bayside" = "#F24236"),
+    name = "Location"
+  ) +
+  labs(
+    title = "Distribution of Daily Fog Hours by Station",
+    x = "Station",
+    y = "Fog Hours per Day",
+    subtitle = "Shows range and distribution of fog duration"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "bottom"
+  )
+
+print(boxplot_fog_hours)
+
+# 2. Violin plot: shows distribution shape
+violin_fog_hours <- ggplot(daily_fog_hours_complete, aes(x = Station, y = fog_hours, fill = Side)) +
+  geom_violin(alpha = 0.7, trim = FALSE) +
+  geom_boxplot(width = 0.2, alpha = 0.8, outlier.size = 0.5) +
+  scale_fill_manual(
+    values = c("Pacific Side" = "#2E86AB", "Bayside" = "#F24236"),
+    name = "Location"
+  ) +
+  labs(
+    title = "Distribution Shape of Daily Fog Hours by Station",
+    x = "Station",
+    y = "Fog Hours per Day",
+    subtitle = "Violin plots show probability density; boxplots show quartiles"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "bottom"
+  )
+
+print(violin_fog_hours)
+
+# 3. Histograms: compare distributions side by side
+histogram_fog_hours <- ggplot(daily_fog_hours_complete, aes(x = fog_hours, fill = Station)) +
+  geom_histogram(alpha = 0.6, bins = 30, position = "identity") +
+  facet_wrap(~ Station, scales = "fixed") +
+  scale_fill_brewer(type = "qual", palette = "Set2") +
+  labs(
+    title = "Distribution of Fog Hours by Station",
+    x = "Fog Hours per Day",
+    y = "Number of Days",
+    subtitle = "Histograms show frequency of different fog durations"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    legend.position = "none"
+  )
+
+print(histogram_fog_hours)
+
+# 4. Summary statistics table
+summary_stats <- daily_fog_hours_complete %>%
+  group_by(Station, Side, Elevation) %>%
+  summarise(
+    n_days = n(),
+    mean_fog_hours = round(mean(fog_hours, na.rm = TRUE), 2),
+    median_fog_hours = round(median(fog_hours, na.rm = TRUE), 2),
+    sd_fog_hours = round(sd(fog_hours, na.rm = TRUE), 2),
+    min_fog_hours = round(min(fog_hours, na.rm = TRUE), 2),
+    max_fog_hours = round(max(fog_hours, na.rm = TRUE), 2),
+    q25 = round(quantile(fog_hours, 0.25, na.rm = TRUE), 2),
+    q75 = round(quantile(fog_hours, 0.75, na.rm = TRUE), 2),
+    days_with_fog = sum(fog_hours > 0, na.rm = TRUE),
+    percent_fog_days = round((days_with_fog / n_days) * 100, 1),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(mean_fog_hours))
+
+cat("SUMMARY STATISTICS: Fog Hours by Station\n")
+cat("========================================\n")
+print(summary_stats)
+
+# 5. Ridgeline plot (uncomment if ggridges is installed)
+# library(ggridges)
+#
+# ridgeline_fog_hours <- ggplot(daily_fog_hours_complete, aes(x = fog_hours, y = Station, fill = Side)) +
+#   geom_density_ridges(alpha = 0.7, scale = 2) +
+#   scale_fill_manual(
+#     values = c("Pacific Side" = "#2E86AB", "Bayside" = "#F24236"),
+#     name = "Location"
+#   ) +
+#   labs(
+#     title = "Fog Hour Distributions by Station",
+#     x = "Fog Hours per Day",
+#     y = "Station"
+#   ) +
+#   theme_minimal()
+#
+# print(ridgeline_fog_hours)
+
+# 6. Comparison by fog intensity category
+intensity_comparison <- daily_fog_hours_complete %>%
+  mutate(
+    fog_intensity = case_when(
+      fog_hours == 0 ~ "No fog",
+      fog_hours > 0 & fog_hours <= 2 ~ "Light fog (0-2h)",
+      fog_hours > 2 & fog_hours <= 6 ~ "Moderate fog (2-6h)",
+      fog_hours > 6 & fog_hours <= 12 ~ "Heavy fog (6-12h)",
+      fog_hours > 12 ~ "Persistent fog (>12h)"
+    ),
+    fog_intensity = factor(fog_intensity, levels = c(
+      "No fog", "Light fog (0-2h)", "Moderate fog (2-6h)",
+      "Heavy fog (6-12h)", "Persistent fog (>12h)"
+    ))
+  ) %>%
+  group_by(Station, Side, fog_intensity) %>%
+  summarise(count = n(), .groups = "drop") %>%
+  group_by(Station) %>%
+  mutate(percentage = round((count / sum(count)) * 100, 1)) %>%
+  ungroup()
+
+p_intensity <- ggplot(intensity_comparison, aes(x = Station, y = percentage, fill = fog_intensity)) +
+  geom_col(position = "stack", alpha = 0.8) +
+  scale_fill_brewer(type = "seq", palette = "Blues", name = "Fog Intensity") +
+  labs(
+    title = "Fog Intensity Distribution by Station",
+    x = "Station",
+    y = "Percentage of Days (%)",
+    subtitle = "Shows proportion of days in each fog intensity category"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "bottom"
+  ) +
+  geom_text(
+    aes(label = ifelse(percentage > 3, paste0(percentage, "%"), "")),
+    position = position_stack(vjust = 0.5),
+    size = 4, color = "orange"
+  )
+
+print(p_intensity)
+```
+
+```{r wetness-tally}
+# Tally of QC'd leaf wetness in 50 mV bins (bin label = lower edge), >= 400 mV only
+df_threshold <- df_clean_all_four_data %>%
+  mutate(wetness_bin = floor(avg_leaf_wetness_QC / 50) * 50) %>%
+  filter(wetness_bin >= 400) %>%
+  count(Station, wetness_bin, name = "count") %>%
+  arrange(Station, wetness_bin)
+
+ggplot(df_threshold, aes(x = factor(wetness_bin), y = count, fill = Station)) +
+  geom_col(position = "dodge") +
+  labs(
+    x = "mV (Wetness), lower edge of 50 mV bin",
+    y = "Tally",
+    title = "Tally of mV per Station"
+  ) +
+  theme_minimal()
+```
+
+```{r data-availability}
+cat("Data Availability Summary:\n")
+cat("All available station-days (after coverage filter):", nrow(daily_fog_hours_all), "\n")
+cat("Complete station-days (all 4 stations):", nrow(daily_fog_hours_complete), "\n")
+cat("Days with all 4 stations:", length(complete_days), "days\n")
+
+station_coverage <- daily_fog_hours_all %>%
+  group_by(Station) %>%
+  summarise(n_days = n(), .groups = "drop") %>%
+  arrange(desc(n_days))
+cat("\nDays of data per station (all available):\n")
+print(station_coverage)
+
+# Dataset used for the statistics below. Switch to daily_fog_hours_all to use every
+# available day, but note the Friedman test needs complete days.
+daily_fog_hours <- daily_fog_hours_complete
+```
+
+```{r median-summary}
+# STEP 4: Median daily fog hours by station
+median_fog_summary <- daily_fog_hours %>%
+  group_by(Station, Side, Elevation) %>%
+  summarise(
+    median_fog_hours = median(fog_hours, na.rm = TRUE),
+    mean_fog_hours = mean(fog_hours, na.rm = TRUE),
+    q25 = quantile(fog_hours, 0.25, na.rm = TRUE),
+    q75 = quantile(fog_hours, 0.75, na.rm = TRUE),
+    n_days = n(),
+    days_with_fog = sum(fog_hours > 0, na.rm = TRUE),
+    percent_fog_days = round(100 * days_with_fog / n(), 1),
+    .groups = "drop"
+  ) %>%
+  arrange(median_fog_hours)
+
+print("Median Daily Fog Hours by Station:")
+print(median_fog_summary)
+
+# Interpretation of median = 0
+cat("\nInterpretation of Results:\n")
+zero_median_stations <- median_fog_summary %>% filter(median_fog_hours == 0)
+if (nrow(zero_median_stations) > 0) {
+  cat("Stations with median = 0 fog hours:\n")
+  for (i in seq_len(nrow(zero_median_stations))) {
+    cat(paste0("- ", zero_median_stations$Station[i], ": ",
+               zero_median_stations$percent_fog_days[i],
+               "% of days had fog (less than 50% of days)\n"))
+  }
+}
+```
+
+```{r statistics}
+# STEP 5: Comparing stations.
+# Every station is measured on the same days, so days act as blocks (not independent
+# samples), and daily fog hours are zero-inflated and skewed. A Friedman test with
+# date as the block, followed by paired Wilcoxon tests, fits that structure.
+daily_fog_hours <- daily_fog_hours %>% arrange(Station, date_only)
+
+friedman_result <- friedman.test(fog_hours ~ Station | date_only, data = daily_fog_hours)
+print(friedman_result)
+
+# Pairwise paired Wilcoxon tests, Holm-adjusted (ties and zeros make exact p-values
+# unavailable, so the normal approximation warnings are suppressed)
+pairwise_result <- suppressWarnings(
+  pairwise.wilcox.test(
+    daily_fog_hours$fog_hours, daily_fog_hours$Station,
+    paired = TRUE, p.adjust.method = "holm"
+  )
+)
+print(pairwise_result)
+```
+
+```{r anova-comparison}
+# ANOVA and Tukey HSD, kept for comparison with earlier results. The residual plots
+# show why it is a poor fit here (non-normal residuals, unequal spread, repeated days).
+anova_model <- aov(fog_hours ~ Station, data = daily_fog_hours)
+print(summary(anova_model))
+
+par(mfrow = c(2, 2))
+plot(anova_model)
+par(mfrow = c(1, 1))
+
+print(TukeyHSD(anova_model))
+```
+
+```{r median-plots}
+# STEP 6: Median daily fog hours plot
+p_median <- ggplot(median_fog_summary, aes(x = reorder(Station, median_fog_hours), y = median_fog_hours, fill = Side)) +
+  geom_col(alpha = 0.8, width = 0.7) +
+  geom_text(aes(label = paste0(round(median_fog_hours, 1), " hrs")),
+            vjust = -0.3, size = 3.5, fontface = "bold") +
+  scale_fill_manual(values = c("Pacific Side" = "#2E86AB", "Bayside" = "#A23B72")) +
+  labs(
+    title = "Median Daily Fog Hours by Station",
+    subtitle = paste0("Based on Quality-Controlled Leaf Wetness Data (>", fog_threshold_mV, " mV, No Rain)"),
+    x = "Station",
+    y = "Median Daily Fog Hours",
+    fill = "Location"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    plot.subtitle = element_text(size = 11, color = "gray60"),
+    axis.title = element_text(size = 12),
+    axis.text = element_text(size = 10),
+    legend.title = element_text(size = 11),
+    legend.text = element_text(size = 10),
+    panel.grid.minor = element_blank()
+  ) +
+  ylim(0, max(median_fog_summary$median_fog_hours, 1) * 1.15)
+
+print(p_median)
+
+# STEP 7: Boxplot of daily fog hours
+p_box <- ggplot(daily_fog_hours, aes(x = reorder(Station, fog_hours, FUN = median), y = fog_hours, fill = Side)) +
+  geom_boxplot(alpha = 0.8, outlier.alpha = 0.6) +
+  scale_fill_manual(values = c("Pacific Side" = "#2E86AB", "Bayside" = "#A23B72")) +
+  labs(
+    title = "Distribution of Daily Fog Hours by Station",
+    subtitle = paste0("Based on ", nrow(daily_fog_hours), " station-days of data"),
+    x = "Station",
+    y = "Daily Fog Hours",
+    fill = "Location"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    plot.subtitle = element_text(size = 11, color = "gray60"),
+    axis.title = element_text(size = 12),
+    axis.text = element_text(size = 10),
+    legend.title = element_text(size = 11),
+    legend.text = element_text(size = 10),
+    panel.grid.minor = element_blank()
+  )
+
+print(p_box)
+```
+
+```{r detailed-summary}
+# STEP 8: Additional summary statistics
+print("Detailed Summary Statistics:")
+detailed_summary <- daily_fog_hours %>%
+  group_by(Station) %>%
+  summarise(
+    n_days = n(),
+    mean_fog_hours = round(mean(fog_hours, na.rm = TRUE), 2),
+    median_fog_hours = round(median(fog_hours, na.rm = TRUE), 2),
+    sd_fog_hours = round(sd(fog_hours, na.rm = TRUE), 2),
+    min_fog_hours = round(min(fog_hours, na.rm = TRUE), 2),
+    max_fog_hours = round(max(fog_hours, na.rm = TRUE), 2),
+    q25 = round(quantile(fog_hours, 0.25, na.rm = TRUE), 2),
+    q75 = round(quantile(fog_hours, 0.75, na.rm = TRUE), 2),
+    days_with_fog = sum(fog_hours > 0),
+    percent_fog_days = round(100 * sum(fog_hours > 0) / n(), 1),
+    .groups = "drop"
+  )
+
+print(detailed_summary)
+
+cat("\nFog Pattern Analysis:\n")
+fog_patterns <- daily_fog_hours %>%
+  mutate(
+    fog_category = case_when(
+      fog_hours == 0 ~ "No fog",
+      fog_hours > 0 & fog_hours <= 2 ~ "Light fog (0-2 hrs)",
+      fog_hours > 2 & fog_hours <= 6 ~ "Moderate fog (2-6 hrs)",
+      fog_hours > 6 ~ "Heavy fog (>6 hrs)"
+    )
+  ) %>%
+  group_by(Station, fog_category) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(Station) %>%
+  mutate(percent = round(100 * n / sum(n), 1)) %>%
+  arrange(Station, desc(n))
+
+print(fog_patterns)
+
+# STEP 9: Combined visualization
+combined_plot <- grid.arrange(p_median, p_box, ncol = 1, heights = c(1, 1.2))
+
+# Save plots if desired
+# ggsave("median_fog_hours.png", p_median, width = 10, height = 6, dpi = 300)
+# ggsave("fog_hours_boxplot.png", p_box, width = 10, height = 6, dpi = 300)
+# ggsave("combined_fog_analysis.png", combined_plot, width = 10, height = 12, dpi = 300)
+```
