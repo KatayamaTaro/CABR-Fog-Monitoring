@@ -1,2 +1,6 @@
-Use clean_dat_weewx_file.rmd first, then the cobine fog files.rmd
+Run Combine_fog_data.Rmd first, then Diagnostic_Plots.Rmd.
+Open the project with CABR-Fog-Monitoring.Rproj before running anything.
+See the main README.md in the project folder for full step by step instructions.
 
+clean_dat_weewx_file.Rmd is optional (converts single .dat files to .csv).
+"Combine fog files.Rmd" and "Diagnostic Plots.Rmd" are the old manual versions, kept for reference only.
