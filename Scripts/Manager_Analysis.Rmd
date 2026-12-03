@@ -36,7 +36,7 @@ plot_dir   <- "./Plots"
 table_dir  <- file.path(plot_dir, "tables")
 dir.create(table_dir, showWarnings = FALSE, recursive = TRUE)
 
-# Fog definition (same as Diagnostic_Plots.Rmd)
+# Fog definition
 fog_threshold_mV <- 335.9   # dry-sensor baseline from the 2023 calibration (Appendix 3)
 obs_per_hour     <- 6       # 10-minute records
 min_obs_per_day  <- 120     # need ~83% of the 144 daily records for a station-day to count

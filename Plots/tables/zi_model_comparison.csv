@@ -1,6 +1,6 @@
 model,converged,AIC,delta_AIC
-Hurdle negative binomial (date effect in both parts),TRUE,37167.616269956176,0
-Zero-inflated beta-binomial (date effect in zero part),TRUE,37281.59868927029,113.98241931411758
-Zero-inflated negative binomial (date effect in zero part),TRUE,37581.37258657074,413.7563166145628
-"Beta-binomial, no zero inflation (date effect)",TRUE,37644.97751015459,477.3612401984137
+Hurdle negative binomial (date effect in both parts),TRUE,37167.616269196704,0
+Zero-inflated beta-binomial (date effect in zero part),TRUE,37281.59868926879,113.98242007208319
+Zero-inflated negative binomial (date effect in zero part),TRUE,37581.37258868706,413.75631949035596
+"Beta-binomial, no zero inflation (date effect)",TRUE,37644.977510156015,477.36124095931154
 Zero-inflated beta-binomial (date effect in count part),FALSE,NA,NA

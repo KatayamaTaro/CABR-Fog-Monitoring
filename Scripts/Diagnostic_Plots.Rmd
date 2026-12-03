@@ -14,11 +14,32 @@ library(gridExtra)
 
 ```{r settings}
 # Analysis settings, kept in one place so they are easy to change
-fog_threshold_mV   <- 335.9  # mean QC'd leaf wetness above this (and no rain) = fog
+fog_threshold_mV   <- 335.9   # mean QC'd leaf wetness above this (and no rain) = fog
 obs_per_hour       <- 6       # 10-minute logging interval
 min_obs_per_day    <- 120     # need ~83% of the 144 daily records for a station-day to count
 min_temp_obs_day   <- 72      # temperature plots: need at least 12 h of records
 station_levels     <- c("Tidepool", "New New", "Event Bluff", "Spicy Bunker")
+min_days_per_month <- 20      # monthly totals and means need at least this many valid days
+gap_days           <- 7       # break plotted lines where data is missing for longer than this
+stuck_min_run      <- 36      # identical consecutive readings (36 = 6 h) count as a frozen sensor
+```
+
+```{r helpers}
+# Adds a segment_id column so plotted lines break across data gaps instead of joining them.
+# by = grouping columns, date_col = name of the date column, gap_days = longest gap to bridge.
+add_gap_segments <- function(df, by, date_col = "date", gap_days = 7) {
+  df %>%
+    group_by(across(all_of(by))) %>%
+    arrange(.data[[date_col]], .by_group = TRUE) %>%
+    mutate(
+      segment_id = paste(
+        cur_group_id(),
+        cumsum(c(0, diff(as.numeric(.data[[date_col]]))) > gap_days),
+        sep = "_"
+      )
+    ) %>%
+    ungroup()
+}
 ```
 
 ```{r read-data}
@@ -607,7 +628,312 @@ print(fog_patterns)
 combined_plot <- grid.arrange(p_median, p_box, ncol = 1, heights = c(1, 1.2))
 
 # Save plots if desired
-ggsave("./Plots/median_fog_hours.png", p_median, width = 10, height = 6, dpi = 300)
-ggsave("./Plots/fog_hours_boxplot.png", p_box, width = 10, height = 6, dpi = 300)
-ggsave("./Plots/combined_fog_analysis.png", combined_plot, width = 10, height = 12, dpi = 300)
+# ggsave("median_fog_hours.png", p_median, width = 10, height = 6, dpi = 300)
+# ggsave("fog_hours_boxplot.png", p_box, width = 10, height = 6, dpi = 300)
+# ggsave("combined_fog_analysis.png", combined_plot, width = 10, height = 12, dpi = 300)
+```
+
+## Which sensor is broken? (Tidepool)
+
+```{r sensor-long}
+# One row per sensor reading, so the three sensors can be compared side by side.
+# dev = how far the sensor sits from the median of the three in that record.
+sensor_long <- bind_rows(
+  df_clean %>% transmute(Station, date_only, time, sensor = "17 ft",
+                         mV = LWmV_17ft_Avg, flagged = flag_17ft, dev = LWmV_17ft_Avg - sensor_median),
+  df_clean %>% transmute(Station, date_only, time, sensor = "50 ft",
+                         mV = LWmV_50ft_Avg, flagged = flag_50ft, dev = LWmV_50ft_Avg - sensor_median),
+  df_clean %>% transmute(Station, date_only, time, sensor = "66 ft",
+                         mV = LWmV_66ft_Avg, flagged = flag_66ft, dev = LWmV_66ft_Avg - sensor_median)
+) %>%
+  mutate(sensor = factor(sensor, levels = c("17 ft", "50 ft", "66 ft")))
+```
+
+```{r sensor-health}
+# Dropout rate per sensor, counted only on records where at least one sensor reported
+# (records where all three are NA are logger gaps, not sensor failures)
+sensor_na <- combined_fog_data %>%
+  filter(!(is.na(LWmV_17ft_Avg) & is.na(LWmV_50ft_Avg) & is.na(LWmV_66ft_Avg))) %>%
+  group_by(Station) %>%
+  summarise(across(c(LWmV_17ft_Avg, LWmV_50ft_Avg, LWmV_66ft_Avg),
+                   ~ round(100 * mean(is.na(.x)), 1)), .groups = "drop") %>%
+  pivot_longer(-Station, names_to = "sensor", values_to = "pct_na") %>%
+  mutate(sensor = recode(sensor, LWmV_17ft_Avg = "17 ft", LWmV_50ft_Avg = "50 ft",
+                         LWmV_66ft_Avg = "66 ft"),
+         sensor = factor(sensor, levels = c("17 ft", "50 ft", "66 ft")))
+
+# Health table, one row per station and sensor:
+#   pct_flagged        share of records where this sensor was the outlier (healthy stations sit near 6%)
+#   median_dev_mV      typical offset from the three-sensor median (a drifting sensor sits away from 0)
+#   median_abs_dev_mV  typical size of that offset
+#   pct_stuck          share of records inside a run of identical readings (a frozen sensor)
+#   longest_run        longest run of identical readings, in records (6 per hour)
+sensor_health <- sensor_long %>%
+  arrange(Station, sensor, date_only, time) %>%
+  group_by(Station, sensor) %>%
+  mutate(run_id = cumsum(c(TRUE, diff(mV) != 0))) %>%
+  ungroup() %>%
+  add_count(Station, sensor, run_id, name = "run_len") %>%
+  group_by(Station, sensor) %>%
+  summarise(
+    n_records = n(),
+    pct_flagged = round(100 * mean(flagged), 1),
+    median_dev_mV = round(median(dev), 1),
+    median_abs_dev_mV = round(median(abs(dev)), 1),
+    pct_stuck = round(100 * mean(run_len >= stuck_min_run), 1),
+    longest_run = max(run_len),
+    .groups = "drop"
+  ) %>%
+  left_join(sensor_na, by = c("Station", "sensor"))
+
+cat("Sensor health by station:\n")
+print(sensor_health, n = Inf, width = Inf)
+
+# How closely does each PAIR of sensors agree? At a healthy station all three pairs are
+# close. If one sensor is bad, the two pairs that include it are large and the pair that
+# excludes it stays small, so the sensor missing from the smallest pair is the suspect.
+# If all three pairs are large, two sensors are likely bad (the median-based flags are
+# then unreliable, and the healthy sensor may even be the one that gets flagged).
+pair_diffs <- df_clean %>%
+  group_by(Station) %>%
+  summarise(
+    `17 vs 50 ft` = round(median(abs(LWmV_17ft_Avg - LWmV_50ft_Avg)), 1),
+    `17 vs 66 ft` = round(median(abs(LWmV_17ft_Avg - LWmV_66ft_Avg)), 1),
+    `50 vs 66 ft` = round(median(abs(LWmV_50ft_Avg - LWmV_66ft_Avg)), 1),
+    .groups = "drop"
+  )
+
+cat("\nMedian absolute difference between sensor pairs (mV):\n")
+print(pair_diffs)
+```
+
+```{r sensor-plots}
+# When did the problem start? Monthly share of records where each sensor was flagged.
+flag_monthly <- sensor_long %>%
+  mutate(month = floor_date(date_only, "month")) %>%
+  group_by(Station, sensor, month) %>%
+  summarise(pct_flagged = 100 * mean(flagged), n_obs = n(), .groups = "drop") %>%
+  filter(n_obs >= obs_per_hour * 24 * min_days_per_month) %>%
+  add_gap_segments(by = c("Station", "sensor"), date_col = "month", gap_days = 45)
+
+p_sensor_flags <- ggplot(flag_monthly, aes(x = month, y = pct_flagged, color = sensor, group = segment_id)) +
+  geom_line(linewidth = 0.7) +
+  geom_point(size = 1) +
+  facet_wrap(~Station, ncol = 2) +
+  labs(
+    title = "Share of Records Flagged by Sensor",
+    subtitle = "A broken sensor stays high; healthy stations sit near the same low baseline",
+    x = "Date",
+    y = "Records flagged (%)",
+    color = "Sensor height"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    plot.subtitle = element_text(size = 12, color = "gray60"),
+    strip.text = element_text(face = "bold", size = 10),
+    legend.position = "bottom",
+    panel.grid.minor = element_blank()
+  ) +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y") +
+  scale_color_brewer(type = "qual", palette = "Set2")
+
+print(p_sensor_flags)
+
+# Raw daily mean readings. A dead sensor shows as a flat line or a constant offset.
+sensor_daily <- sensor_long %>%
+  group_by(Station, sensor, date = date_only) %>%
+  summarise(daily_mV = mean(mV), n_obs = n(), .groups = "drop") %>%
+  filter(n_obs >= min_temp_obs_day) %>%
+  add_gap_segments(by = c("Station", "sensor"), date_col = "date", gap_days = gap_days)
+
+p_sensor_daily <- ggplot(sensor_daily, aes(x = date, y = daily_mV, group = segment_id)) +
+  geom_line(color = "steelblue", linewidth = 0.4) +
+  geom_hline(yintercept = fog_threshold_mV, linetype = "dashed", color = "gray40") +
+  facet_grid(Station ~ sensor) +
+  labs(
+    title = "Daily Mean Leaf Wetness by Sensor",
+    subtitle = "Dashed line = fog threshold. A frozen sensor is a flat line; a drifting one sits apart from its neighbors",
+    x = "Date",
+    y = "Daily mean leaf wetness (mV)"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    plot.subtitle = element_text(size = 12, color = "gray60"),
+    strip.text = element_text(face = "bold", size = 10),
+    panel.grid.minor = element_blank()
+  ) +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y")
+
+print(p_sensor_daily)
+```
+
+## Rainfall over time
+
+```{r rainfall}
+## Rainfall over time
+# Daily rainfall total per station. Uses combined_fog_data (not the fog subset), and a
+# station-day needs enough records so gaps do not understate the total.
+rain_daily <- combined_fog_data %>%
+  mutate(date = as.Date(date)) %>%
+  filter(!is.na(Rain_mm_Tot), Rain_mm_Tot >= 0) %>%
+  group_by(Station, date) %>%
+  summarise(rain_mm = sum(Rain_mm_Tot), n_obs = n(), .groups = "drop") %>%
+  filter(n_obs >= min_obs_per_day) %>%
+  mutate(Station = factor(Station, levels = station_levels))
+
+# Monthly totals per year, kept only for months with enough valid days
+rain_monthly <- rain_daily %>%
+  mutate(month = floor_date(date, "month")) %>%
+  group_by(Station, month) %>%
+  summarise(rain_mm = sum(rain_mm), n_days = n(), .groups = "drop") %>%
+  filter(n_days >= min_days_per_month)
+
+# Total rainfall for each individual month (Jan 2023, Feb 2023, ...), one panel per station
+p_rain_monthly <- ggplot(rain_monthly, aes(x = month, y = rain_mm, fill = Station)) +
+  geom_col(width = 25) +   # width is in days on a date axis
+  facet_wrap(~Station, ncol = 2) +
+  labs(
+    title = "Total Rainfall per Month by Station",
+    subtitle = paste0("A blank month means no rain or fewer than ", min_days_per_month, " valid days of data"),
+    x = "Date",
+    y = "Total rainfall (mm)"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    plot.subtitle = element_text(size = 12, color = "gray60"),
+    strip.text = element_text(face = "bold", size = 10),
+    legend.position = "none",
+    panel.grid.minor = element_blank(),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 8)
+  ) +
+  scale_x_date(date_breaks = "3 months", date_labels = "%Y-%m") +
+  scale_fill_brewer(type = "qual", palette = "Set2")
+
+print(p_rain_monthly)
+
+p_rain_daily <- ggplot(rain_daily, aes(x = date, y = rain_mm)) +
+  geom_col(fill = "steelblue", width = 1) +
+  facet_wrap(~Station, ncol = 2) +
+  labs(
+    title = "Daily Rainfall by Station",
+    subtitle = "Same y-axis for every station so they can be compared directly",
+    x = "Date",
+    y = "Daily rainfall (mm)"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    plot.subtitle = element_text(size = 12, color = "gray60"),
+    strip.text = element_text(face = "bold", size = 10),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 8),
+    panel.grid.minor = element_blank()
+  ) +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y")
+
+print(p_rain_daily)
+
+# Rain totals per calendar year with the number of valid days behind each. Stations
+# should be broadly similar, so a station that is far off deserves a look.
+rain_annual <- rain_daily %>%
+  mutate(year = year(date)) %>%
+  group_by(Station, year) %>%
+  summarise(total_mm = round(sum(rain_mm), 1), n_days = n(), .groups = "drop")
+
+cat("Rainfall per calendar year (n_days = valid days in that year):\n")
+print(rain_annual, n = Inf, width = Inf)
+```
+
+## Seasonality of fog
+
+```{r fog-seasonality}
+# Uses every station-day that passed the coverage filter, so a station does not need
+# the other three to have data on the same day. Tidepool values depend on the sensor
+# problem above, so read its panel with care until that is sorted out.
+fog_daily <- daily_fog_hours_all %>%
+  rename(date = date_only) %>%
+  mutate(Station = factor(Station, levels = station_levels))
+
+# Mean daily fog hours per month (fog hours per day, averaged over the valid days)
+fog_monthly <- fog_daily %>%
+  mutate(month = floor_date(date, "month")) %>%
+  group_by(Station, month) %>%
+  summarise(mean_daily_fog_hours = mean(fog_hours), n_days = n(), .groups = "drop") %>%
+  filter(n_days >= min_days_per_month) %>%
+  add_gap_segments(by = "Station", date_col = "month", gap_days = 45)
+
+# 1. Fog over time, all stations (like the temperature plot)
+p_fog_monthly <- ggplot(fog_monthly, aes(x = month, y = mean_daily_fog_hours, color = Station, group = segment_id)) +
+  geom_line(alpha = 0.7, linewidth = 0.6) +
+  geom_point(size = 1.2) +
+  labs(
+    title = "Fog Hours per Day by Month and Station",
+    subtitle = paste0("Mean daily fog hours (", fog_threshold_mV, " mV, no rain); months with fewer than ",
+                      min_days_per_month, " valid days are left out"),
+    x = "Date",
+    y = "Mean daily fog hours",
+    color = "Station"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    plot.subtitle = element_text(size = 12, color = "gray60"),
+    legend.position = "bottom",
+    panel.grid.minor = element_blank(),
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  ) +
+  scale_x_date(date_breaks = "3 months", date_labels = "%Y-%m") +
+  scale_color_brewer(type = "qual", palette = "Set2")
+
+print(p_fog_monthly)
+
+# 2. Seasonal overlay: month of year on the x-axis, one line per year. If the lines
+# rise and fall in the same months, fog is seasonal.
+fog_season <- fog_monthly %>%
+  mutate(month_num = month(month), year = factor(year(month)))
+
+p_fog_season <- ggplot(fog_season, aes(x = month_num, y = mean_daily_fog_hours, color = year, group = interaction(year, segment_id))) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1.5) +
+  facet_wrap(~Station, ncol = 2) +
+  labs(
+    title = "Seasonality of Fog by Station",
+    subtitle = "One line per year: matching shapes across years indicate a seasonal pattern",
+    x = "Month",
+    y = "Mean daily fog hours",
+    color = "Year"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 14, face = "bold"),
+    plot.subtitle = element_text(size = 12, color = "gray60"),
+    strip.text = element_text(face = "bold", size = 10),
+    legend.position = "bottom",
+    panel.grid.minor = element_blank()
+  ) +
+  scale_x_continuous(breaks = 1:12, labels = month.abb) +
+  scale_color_viridis_d(end = 0.9)
+
+print(p_fog_season)
+
+# 3. Average across all years: mean daily fog hours by calendar month
+fog_climatology <- fog_daily %>%
+  mutate(month = factor(month.abb[month(date)], levels = month.abb)) %>%
+  group_by(Station, month) %>%
+  summarise(mean_daily_fog_hours = round(mean(fog_hours), 2), .groups = "drop") %>%
+  pivot_wider(names_from = Station, values_from = mean_daily_fog_hours)
+
+cat("Mean daily fog hours by calendar month (all years pooled):\n")
+print(fog_climatology, n = 12, width = Inf)
+
+# Does fog differ by month within each station? Kruskal-Wallis on daily fog hours.
+# Consecutive days are not independent, so treat the p-values as a rough guide only.
+fog_season_test <- fog_daily %>%
+  group_by(Station) %>%
+  summarise(kruskal_p = signif(kruskal.test(fog_hours ~ factor(month(date)))$p.value, 3), .groups = "drop")
+
+cat("\nKruskal-Wallis test of daily fog hours across months:\n")
+print(fog_season_test)
 ```
