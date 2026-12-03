@@ -1,0 +1,21 @@
+Station,year,longest_dry_spell_days,spells_7plus_days
+Tidepool,2022,4,0
+Tidepool,2023,8,1
+Tidepool,2024,8,1
+Tidepool,2025,4,0
+Tidepool,2026,8,1
+New New,2022,4,0
+New New,2023,8,1
+New New,2024,9,3
+New New,2025,10,1
+New New,2026,22,3
+Event Bluff,2022,3,0
+Event Bluff,2023,8,1
+Event Bluff,2024,20,7
+Event Bluff,2025,19,2
+Event Bluff,2026,22,4
+Spicy Bunker,2022,5,0
+Spicy Bunker,2023,9,3
+Spicy Bunker,2024,12,5
+Spicy Bunker,2025,3,0
+Spicy Bunker,2026,16,5

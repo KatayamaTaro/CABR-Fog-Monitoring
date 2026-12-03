@@ -1,0 +1,748 @@
+---
+title: "Fog analyses for park managers (2022-2026 report)"
+output: html_document
+editor_options:
+  chunk_output_type: console
+---
+
+Analyses for the multi-year fog report written for resource managers at
+Cabrillo National Monument. Run `Combine_fog_data.Rmd` first so that
+`Data/PROCESSED/all_fog_station_data.csv` exists, then open the project with
+`CABR-Fog-Monitoring.Rproj` and Run All (or Knit with Knit Directory set to
+Project Directory).
+
+Sections:
+
+1. **Fog calendar**: when fog occurs at each station, by month and hour of day.
+2. **Dry-season moisture budget**: estimated fog water against rainfall.
+3. **Fog cooling and drying stress**: daily maximum temperature and vapor
+   pressure deficit (VPD) on fog days compared with clear days.
+4. **Zero-inflated (hurdle) models** comparing daily fog duration across stations and seasons.
+
+All figures are written to `Plots/` with an `mgr_` prefix and the tables to
+`Plots/tables/`.
+
+```{r setup, message=FALSE}
+library(tidyverse)   # ggplot2, dplyr, tidyr, lubridate, readr
+library(glmmTMB)     # zero-inflated mixed models
+library(emmeans)     # model-based means and contrasts
+```
+
+## Settings
+
+```{r settings}
+data_file  <- "./Data/PROCESSED/all_fog_station_data.csv"
+plot_dir   <- "./Plots"
+table_dir  <- file.path(plot_dir, "tables")
+dir.create(table_dir, showWarnings = FALSE, recursive = TRUE)
+
+# Fog definition (same as Diagnostic_Plots.Rmd)
+fog_threshold_mV <- 335.9   # dry-sensor baseline from the 2023 calibration (Appendix 3)
+obs_per_hour     <- 6       # 10-minute records
+min_obs_per_day  <- 120     # need ~83% of the 144 daily records for a station-day to count
+
+# Leaf wetness to water calibration (2023 report, Appendix 3, Figure 9).
+# mL of water on one sensor = (mV - intercept) / slope.
+# The slope here is read off Figure 9 (about 350 mV at 0.1 mL, about 785 mV at 3.0 mL).
+# REPLACE with the exact regression coefficient from the 2023 calibration script.
+calib_intercept_mV  <- fog_threshold_mV
+calib_slope_mV_mL   <- 150
+sensor_area_cm2     <- 12 * 5.8  # one face of the dielectric leaf wetness sensor
+
+# Rain used to exclude rain-wetted leaf wetness records.
+# The ClimaVUE 50 drop counters at New New and Spicy Bunker register fog drip as rain
+# (70-170 mm "rain" in July-August), which wrongly removed foggy records there. Fog is
+# therefore screened with a park-wide rain flag from the tipping-bucket gauges:
+# Event Bluff first, Tidepool where Event Bluff is missing.
+rain_reference_stations <- c("Event Bluff", "Tidepool")  # order = priority
+rain_buffer_hours       <- 2   # also exclude the 2 hours after rain, while leaves dry
+use_station_rain        <- FALSE  # TRUE reproduces the old per-station rain screen
+
+# Seasons
+dry_months <- 5:10   # May-October
+
+# Plausibility limits for the weather data
+rh_max_valid      <- 102   # RH above this is a sensor error; 100-102 is capped at 100
+rain_max_10min_mm <- 25    # more than 25 mm in 10 minutes is treated as a logger error
+temp_limits_C     <- c(-5, 45)
+
+# Fog day definitions used for the temperature and VPD comparison
+fog_day_min_hours   <- 6   # "fog day": at least this many fog hours
+clear_day_max_hours <- 0   # "clear day": no fog at all
+
+station_levels <- c("Tidepool", "New New", "Event Bluff", "Spicy Bunker")
+station_labels <- c("Tidepool"     = "Ocean-side, low (15 m)",
+                    "New New"      = "Ocean-side, mid (51 m)",
+                    "Event Bluff"  = "Ocean-side, high (120 m)",
+                    "Spicy Bunker" = "Bay-side, mid (49 m)")
+# Two-line labels for crowded x axes
+station_labels_short <- c("Tidepool" = "Ocean low\n(15 m)", "New New" = "Ocean mid\n(51 m)",
+                          "Event Bluff" = "Ocean high\n(120 m)", "Spicy Bunker" = "Bay mid\n(49 m)")
+station_colors <- c("Tidepool" = "#1B6CA8", "New New" = "#4EA3D9",
+                    "Event Bluff" = "#9CCBEA", "Spicy Bunker" = "#C2593F")
+
+theme_report <- theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"),
+        plot.subtitle = element_text(color = "gray40"),
+        panel.grid.minor = element_blank(),
+        strip.text = element_text(face = "bold"),
+        legend.position = "bottom")
+
+save_plot <- function(p, name, width = 10, height = 6) {
+  ggsave(file.path(plot_dir, paste0("mgr_", name, ".png")), p,
+         width = width, height = height, dpi = 300, bg = "white")
+}
+```
+
+## Read and quality control
+
+```{r read}
+raw <- read_csv(data_file, show_col_types = FALSE, progress = FALSE) %>%
+  select(-any_of(c("X", "...1")))
+```
+
+```{r weather-qc}
+# Weather QC: remove values that are physically impossible
+wx <- raw %>%
+  mutate(
+    RH_Avg      = case_when(RH_Avg > rh_max_valid | RH_Avg < 0 ~ NA_real_,
+                            RH_Avg > 100 ~ 100,
+                            TRUE ~ RH_Avg),
+    Rain_mm_Tot = if_else(Rain_mm_Tot < 0 | Rain_mm_Tot > rain_max_10min_mm, NA_real_, Rain_mm_Tot),
+    AirT_C_Avg  = if_else(AirT_C_Avg < temp_limits_C[1] | AirT_C_Avg > temp_limits_C[2], NA_real_, AirT_C_Avg)
+  )
+
+weather_qc_report <- raw %>%
+  group_by(Station) %>%
+  summarise(
+    rh_removed   = sum(RH_Avg > rh_max_valid | RH_Avg < 0, na.rm = TRUE),
+    rain_removed = sum(Rain_mm_Tot < 0 | Rain_mm_Tot > rain_max_10min_mm, na.rm = TRUE),
+    temp_removed = sum(AirT_C_Avg < temp_limits_C[1] | AirT_C_Avg > temp_limits_C[2], na.rm = TRUE),
+    .groups = "drop"
+  )
+print(weather_qc_report)
+```
+
+```{r park-rain}
+# TRUE when it rained in this hour or any of the previous `buffer` hours
+recent_rain <- function(wet, buffer) {
+  out <- wet
+  for (k in seq_len(buffer)) out <- out | lag(wet, k, default = FALSE)
+  out
+}
+
+# Hourly park rainfall from the reference gauges
+park_rain_hourly <- wx %>%
+  filter(Station %in% rain_reference_stations, !is.na(Rain_mm_Tot)) %>%
+  mutate(hour_start = floor_date(ymd_hms(paste(date, time), tz = "UTC"), "hour")) %>%
+  group_by(Station, hour_start) %>%
+  summarise(rain_mm = sum(Rain_mm_Tot), .groups = "drop") %>%
+  mutate(priority = match(Station, rain_reference_stations)) %>%
+  group_by(hour_start) %>%
+  slice_min(priority, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(hour_start, park_rain_mm = rain_mm) %>%
+  complete(hour_start = seq(min(hour_start), max(hour_start), by = "hour")) %>%
+  arrange(hour_start) %>%
+  mutate(
+    # Rain in this hour or the previous rain_buffer_hours hours
+    rain_recent = recent_rain(replace_na(park_rain_mm, 0) > 0, rain_buffer_hours),
+    park_rain_missing = is.na(park_rain_mm)
+  )
+
+park_rain_daily <- park_rain_hourly %>%
+  mutate(date = as.Date(hour_start)) %>%
+  group_by(date) %>%
+  summarise(park_rain_mm = if (sum(!park_rain_missing) >= 20) sum(park_rain_mm, na.rm = TRUE) else NA_real_,
+            .groups = "drop")
+
+# How the ClimaVUE drop counters compare with the reference gauge, by month
+gauge_compare <- wx %>%
+  mutate(date = as.Date(date), month = month(date)) %>%
+  group_by(Station, month) %>%
+  summarise(station_rain_mm_per_yr = sum(Rain_mm_Tot, na.rm = TRUE) / n_distinct(year(date)),
+            .groups = "drop") %>%
+  pivot_wider(names_from = Station, values_from = station_rain_mm_per_yr)
+print(gauge_compare)
+write_csv(gauge_compare, file.path(table_dir, "rain_gauge_comparison_by_month.csv"))
+```
+
+```{r sensor-qc}
+# Leaf wetness QC, identical to Diagnostic_Plots.Rmd: each sensor is compared with
+# the median of the three; outlying sensors are dropped and the rest averaged.
+med3 <- function(x, y, z) pmax(pmin(x, y), pmin(pmax(x, y), z))
+
+lw <- wx %>%
+  filter(!is.na(LWmV_17ft_Avg), !is.na(LWmV_50ft_Avg), !is.na(LWmV_66ft_Avg)) %>%
+  mutate(hour_start = floor_date(ymd_hms(paste(date, time), tz = "UTC"), "hour")) %>%
+  left_join(park_rain_hourly %>% select(hour_start, rain_recent, park_rain_missing),
+            by = "hour_start") %>%
+  mutate(
+    rain_flag = if (use_station_rain) Rain_mm_Tot > 0 else rain_recent,
+    rain_flag_old = Rain_mm_Tot > 0
+  ) %>%
+  filter(!is.na(rain_flag)) %>%
+  mutate(
+    sensor_median = med3(LWmV_17ft_Avg, LWmV_50ft_Avg, LWmV_66ft_Avg),
+    sensor_mad = 1.4826 * med3(abs(LWmV_17ft_Avg - sensor_median),
+                               abs(LWmV_50ft_Avg - sensor_median),
+                               abs(LWmV_66ft_Avg - sensor_median)),
+    mad_threshold = pmax(sensor_mad * 2.5, 100),
+    LW17 = if_else(abs(LWmV_17ft_Avg - sensor_median) > mad_threshold, NA_real_, LWmV_17ft_Avg),
+    LW50 = if_else(abs(LWmV_50ft_Avg - sensor_median) > mad_threshold, NA_real_, LWmV_50ft_Avg),
+    LW66 = if_else(abs(LWmV_66ft_Avg - sensor_median) > mad_threshold, NA_real_, LWmV_66ft_Avg),
+    n_valid = (!is.na(LW17)) + (!is.na(LW50)) + (!is.na(LW66))
+  ) %>%
+  filter(n_valid >= 2) %>%
+  mutate(
+    lw_mV     = rowMeans(cbind(LW17, LW50, LW66), na.rm = TRUE),
+    is_fog    = lw_mV > fog_threshold_mV & !rain_flag,
+    is_fog_old = lw_mV > fog_threshold_mV & !replace_na(rain_flag_old, TRUE),
+    water_mL  = pmax(0, (lw_mV - calib_intercept_mV) / calib_slope_mV_mL),
+    Station   = factor(Station, levels = station_levels),
+    date      = as.Date(date),
+    datetime  = ymd_hms(paste(date, time), tz = "UTC"),  # UTC only so DST does not shift times
+    hour      = hour(datetime),
+    month     = month(date),
+    year      = year(date),
+    season    = if_else(month %in% dry_months, "Dry (May-Oct)", "Wet (Nov-Apr)"),
+    # Water year: Oct-Sep, labelled by the year it ends (Oct 2023 - Sep 2024 = WY2024)
+    water_year = if_else(month >= 10, year + 1L, year)
+  ) %>%
+  select(Station, date, time, datetime, hour, month, year, season, water_year,
+         lw_mV, is_fog, is_fog_old, water_mL, Rain_mm_Tot, AirT_C_Avg, RH_Avg, WS_ms_Avg)
+
+stopifnot(!anyNA(lw$Station))
+```
+
+## Daily table
+
+```{r vpd}
+# Saturation vapor pressure (kPa, Tetens) and vapor pressure deficit
+svp_kPa <- function(t) 0.6108 * exp(17.27 * t / (t + 237.3))
+```
+
+```{r daily}
+# Fog water deposition: positive increases in water held on the sensor during fog,
+# from 30-minute block means (as in the 2023 report) to damp sensor noise.
+deposition <- lw %>%
+  mutate(block = floor_date(datetime, "30 minutes")) %>%
+  group_by(Station, block) %>%
+  summarise(water_mL = mean(water_mL), fog = all(is_fog), n = n(), .groups = "drop") %>%
+  filter(n >= 2) %>%
+  arrange(Station, block) %>%
+  group_by(Station) %>%
+  mutate(
+    gap_ok = as.numeric(difftime(block, lag(block), units = "mins")) == 30,
+    gain_mL = if_else(gap_ok & fog, pmax(0, water_mL - lag(water_mL)), 0, missing = 0)
+  ) %>%
+  ungroup() %>%
+  mutate(date = as.Date(block)) %>%
+  group_by(Station, date) %>%
+  summarise(fog_water_mL = sum(gain_mL), .groups = "drop") %>%
+  # mL on a sensor face of known area -> mm of water depth (1 mL / 1 cm2 = 10 mm)
+  mutate(fog_water_mm = fog_water_mL / sensor_area_cm2 * 10)
+
+# Weather by station-day uses all weather records (not only those with leaf wetness)
+daily_wx <- wx %>%
+  mutate(Station = factor(Station, levels = station_levels),
+         date = as.Date(date),
+         vpd_kPa = svp_kPa(AirT_C_Avg) * (1 - RH_Avg / 100)) %>%
+  group_by(Station, date) %>%
+  summarise(
+    n_wx     = sum(!is.na(AirT_C_Avg)),
+    tmax     = if (n_wx[1] >= 72) max(AirT_C_Avg, na.rm = TRUE) else NA_real_,
+    tmin     = if (n_wx[1] >= 72) min(AirT_C_Avg, na.rm = TRUE) else NA_real_,
+    tmean    = if (n_wx[1] >= 72) mean(AirT_C_Avg, na.rm = TRUE) else NA_real_,
+    vpd_max  = if (sum(!is.na(vpd_kPa)) >= 72) max(vpd_kPa, na.rm = TRUE) else NA_real_,
+    vpd_mean = if (sum(!is.na(vpd_kPa)) >= 72) mean(vpd_kPa, na.rm = TRUE) else NA_real_,
+    rain_mm  = sum(Rain_mm_Tot, na.rm = TRUE),
+    n_rain   = sum(!is.na(Rain_mm_Tot)),
+    .groups = "drop"
+  )
+
+daily <- lw %>%
+  group_by(Station, date, month, year, season, water_year) %>%
+  summarise(
+    n_obs       = n(),
+    fog_n       = sum(is_fog),
+    fog_hours   = fog_n / obs_per_hour,
+    day_fog_hrs = sum(is_fog & hour >= 10 & hour < 16) / obs_per_hour,  # midday fog
+    fog_hours_old_rain_rule = sum(is_fog_old) / obs_per_hour,
+    .groups = "drop"
+  ) %>%
+  filter(n_obs >= min_obs_per_day) %>%
+  left_join(deposition, by = c("Station", "date")) %>%
+  left_join(daily_wx, by = c("Station", "date")) %>%
+  left_join(park_rain_daily, by = "date") %>%
+  mutate(fog_n = as.integer(round(fog_n * 144 / n_obs)),  # scale counts to a full day
+         fog_hours = fog_n / obs_per_hour)
+
+# Effect of the rain screen: fog hours with the park-wide rule vs the old per-station rule
+rain_rule_effect <- daily %>%
+  group_by(Station) %>%
+  summarise(mean_fog_hours_park_rain_rule = mean(fog_hours),
+            mean_fog_hours_station_rain_rule = mean(fog_hours_old_rain_rule),
+            .groups = "drop")
+print(rain_rule_effect)
+write_csv(rain_rule_effect, file.path(table_dir, "rain_rule_effect.csv"))
+
+daily %>%
+  group_by(Station) %>%
+  summarise(days = n(), first = min(date), last = max(date),
+            pct_days_any_fog = round(100 * mean(fog_n > 0), 1),
+            median_fog_hours = median(fog_hours), .groups = "drop") %>%
+  print()
+
+write_csv(daily, file.path(table_dir, "daily_station_summary.csv"))
+```
+
+```{r coverage-plot}
+# Which days each station has usable data for, so readers can judge the gaps
+p_cov <- daily %>%
+  ggplot(aes(x = date, y = fct_rev(Station), color = Station)) +
+  geom_point(shape = "|", size = 5) +
+  scale_color_manual(values = station_colors, guide = "none") +
+  scale_y_discrete(labels = station_labels) +
+  labs(title = "Days with usable leaf wetness data",
+       subtitle = paste0("A day counts when at least ", min_obs_per_day, " of 144 ten-minute records passed QC"),
+       x = NULL, y = NULL) +
+  theme_report
+print(p_cov)
+save_plot(p_cov, "data_coverage", height = 3.5)
+```
+
+## 1. Fog calendar
+
+```{r calendar-monthly}
+# Mean fog hours per day for every station, month and year
+monthly <- daily %>%
+  group_by(Station, year, month) %>%
+  summarise(days = n(), mean_fog_hours = mean(fog_hours),
+            pct_fog_days = 100 * mean(fog_n > 0), .groups = "drop") %>%
+  filter(days >= 15)   # months with at least half the days present
+
+write_csv(monthly, file.path(table_dir, "monthly_fog_hours.csv"))
+
+# Climatology across years
+monthly_clim <- daily %>%
+  group_by(Station, month) %>%
+  summarise(mean_fog_hours = mean(fog_hours),
+            se = sd(fog_hours) / sqrt(n()),
+            pct_fog_days = 100 * mean(fog_n > 0),
+            days = n(), .groups = "drop")
+
+write_csv(monthly_clim, file.path(table_dir, "monthly_fog_climatology.csv"))
+
+p_clim <- ggplot(monthly_clim, aes(x = month, y = mean_fog_hours, color = Station)) +
+  annotate("rect", xmin = min(dry_months) - 0.5, xmax = max(dry_months) + 0.5,
+           ymin = -Inf, ymax = Inf, fill = "#F3E9D2", alpha = 0.6) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  geom_errorbar(aes(ymin = mean_fog_hours - se, ymax = mean_fog_hours + se), width = 0.2) +
+  scale_x_continuous(breaks = 1:12, labels = month.abb) +
+  scale_color_manual(values = station_colors, labels = station_labels, name = NULL) +
+  labs(title = "Average fog hours per day by month",
+       subtitle = "All years combined (mean ± SE); shaded months are the dry season",
+       x = NULL, y = "Fog hours per day") +
+  theme_report
+print(p_clim)
+save_plot(p_clim, "fog_calendar_monthly")
+
+p_month_year <- ggplot(monthly, aes(x = month, y = factor(year), fill = mean_fog_hours)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = round(mean_fog_hours, 1)), size = 3) +
+  facet_wrap(~ Station, ncol = 2, labeller = labeller(Station = station_labels)) +
+  scale_x_continuous(breaks = 1:12, labels = substr(month.abb, 1, 1)) +
+  scale_fill_gradient(low = "#FFFFFF", high = "#1B6CA8", name = "Fog hours / day") +
+  labs(title = "Fog hours per day, month by month",
+       subtitle = "Blank cells: fewer than 15 days of data in that month",
+       x = NULL, y = NULL) +
+  theme_report + theme(panel.grid = element_blank())
+print(p_month_year)
+save_plot(p_month_year, "fog_calendar_month_by_year", height = 7)
+```
+
+```{r calendar-diel}
+# Probability of fog by hour of day and month: when fog arrives and burns off
+diel <- lw %>%
+  semi_join(daily, by = c("Station", "date")) %>%
+  group_by(Station, month, hour) %>%
+  summarise(pct_fog = 100 * mean(is_fog), .groups = "drop")
+
+write_csv(diel, file.path(table_dir, "fog_by_hour_and_month.csv"))
+
+p_diel <- ggplot(diel, aes(x = month, y = hour, fill = pct_fog)) +
+  geom_tile() +
+  facet_wrap(~ Station, ncol = 2, labeller = labeller(Station = station_labels)) +
+  scale_x_continuous(breaks = 1:12, labels = substr(month.abb, 1, 1), expand = c(0, 0)) +
+  scale_y_continuous(breaks = seq(0, 21, 3), expand = c(0, 0)) +
+  scale_fill_viridis_c(option = "mako", direction = -1, name = "% of time with fog") +
+  labs(title = "When fog is present: hour of day by month",
+       subtitle = "Share of 10-minute records classed as fog, all years combined (local standard/daylight time as logged)",
+       x = NULL, y = "Hour of day") +
+  theme_report
+print(p_diel)
+save_plot(p_diel, "fog_calendar_hour_by_month", height = 7)
+
+# Typical fog onset and burn-off in the dry season: hours where fog probability > 50% of its daily peak
+diel_dry <- diel %>%
+  filter(month %in% dry_months) %>%
+  group_by(Station, hour) %>%
+  summarise(pct_fog = mean(pct_fog), .groups = "drop")
+
+p_diel_dry <- ggplot(diel_dry, aes(x = hour, y = pct_fog, color = Station)) +
+  geom_line(linewidth = 1) +
+  scale_color_manual(values = station_colors, labels = station_labels, name = NULL) +
+  scale_x_continuous(breaks = seq(0, 23, 3)) +
+  labs(title = "Daily fog cycle in the dry season (May-October)",
+       x = "Hour of day", y = "% of time with fog") +
+  theme_report
+print(p_diel_dry)
+save_plot(p_diel_dry, "fog_daily_cycle_dry_season")
+```
+
+## 2. Dry-season moisture budget
+
+```{r budget}
+# Seasonal totals per station and year. Rainfall is the park reference gauge
+# (Event Bluff, Tidepool as backup), the same for every station.
+season_budget <- daily %>%
+  mutate(season_year = if_else(season == "Dry (May-Oct)", year, water_year)) %>%
+  group_by(Station, season, season_year) %>%
+  summarise(
+    days            = n(),
+    days_rain_gauge = sum(!is.na(park_rain_mm)),
+    fog_hours_total = sum(fog_hours),
+    fog_hours_per_day = mean(fog_hours),
+    fog_water_mm    = sum(fog_water_mm, na.rm = TRUE),
+    rain_mm         = sum(park_rain_mm, na.rm = TRUE),   # park reference gauge
+    .groups = "drop"
+  ) %>%
+  mutate(
+    fog_share_pct = round(100 * fog_water_mm / (fog_water_mm + rain_mm), 1),
+    # Scale fog water to a full season so partial seasons are comparable
+    season_days = if_else(season == "Dry (May-Oct)", 184, 181),
+    fog_water_mm_full_season = fog_water_mm * season_days / days
+  )
+
+write_csv(season_budget, file.path(table_dir, "seasonal_moisture_budget.csv"))
+print(season_budget %>% filter(season == "Dry (May-Oct)"))
+
+budget_plot_data <- season_budget %>%
+  filter(season == "Dry (May-Oct)", days >= 120) %>%
+  select(Station, season_year, Fog = fog_water_mm, Rain = rain_mm) %>%
+  pivot_longer(c(Fog, Rain), names_to = "source", values_to = "mm")
+
+p_budget <- ggplot(budget_plot_data, aes(x = factor(season_year), y = mm, fill = source)) +
+  geom_col(position = "stack") +
+  facet_wrap(~ Station, nrow = 1, scales = "free_x", labeller = labeller(Station = station_labels)) +
+  scale_fill_manual(values = c(Fog = "#4EA3D9", Rain = "#5B5B5B"), name = NULL) +
+  labs(title = "Dry-season (May-October) moisture: estimated fog water and rainfall",
+       subtitle = "Fog water is estimated from leaf wetness (mm of water on a sensor face); seasons with at least 120 days of data",
+       x = "Dry season", y = "Water (mm)") +
+  theme_report
+print(p_budget)
+save_plot(p_budget, "dry_season_moisture_budget", width = 11)
+
+# Cumulative fog water through each dry season
+cum_fog <- daily %>%
+  filter(season == "Dry (May-Oct)") %>%
+  arrange(Station, date) %>%
+  group_by(Station, year) %>%
+  mutate(cum_fog_mm = cumsum(replace_na(fog_water_mm, 0)),
+         doy = yday(date)) %>%
+  ungroup()
+
+p_cum <- ggplot(cum_fog, aes(x = as.Date(doy - 1, origin = "2000-01-01"), y = cum_fog_mm,
+                             color = factor(year))) +
+  geom_line(linewidth = 0.9) +
+  facet_wrap(~ Station, nrow = 1, labeller = labeller(Station = station_labels)) +
+  scale_x_date(date_labels = "%b", date_breaks = "1 month") +
+  scale_color_brewer(palette = "Dark2", name = "Year") +
+  labs(title = "Cumulative estimated fog water through the dry season",
+       x = NULL, y = "Cumulative fog water (mm)") +
+  theme_report + theme(axis.text.x = element_text(angle = 45, hjust = 1))
+print(p_cum)
+save_plot(p_cum, "dry_season_cumulative_fog_water", width = 12)
+
+# Dry spells: longest run of days with no fog and no rain, each dry season
+dry_spells <- daily %>%
+  filter(season == "Dry (May-Oct)") %>%
+  arrange(Station, date) %>%
+  group_by(Station, year) %>%
+  mutate(dry_day = fog_n == 0 & replace_na(park_rain_mm, 0) == 0,
+         new_run = !dry_day | c(TRUE, diff(date) != 1),
+         run_id = cumsum(new_run)) %>%
+  filter(dry_day) %>%
+  group_by(Station, year, run_id) %>%
+  summarise(length = n(), start = min(date), .groups = "drop") %>%
+  group_by(Station, year) %>%
+  summarise(longest_dry_spell_days = max(length),
+            spells_7plus_days = sum(length >= 7), .groups = "drop")
+
+write_csv(dry_spells, file.path(table_dir, "dry_season_dry_spells.csv"))
+print(dry_spells)
+```
+
+## 3. Fog cooling and drying stress
+
+```{r cooling}
+# Compare fog days with clear days within the same station and month, so that the
+# seasonal cycle does not masquerade as a fog effect.
+fog_vs_clear <- daily %>%
+  filter(!is.na(tmax), !is.na(vpd_max), replace_na(park_rain_mm, 0) == 0) %>%
+  mutate(day_type = case_when(fog_hours >= fog_day_min_hours ~ "Fog day",
+                              fog_hours <= clear_day_max_hours ~ "No-fog day",
+                              TRUE ~ NA_character_)) %>%
+  filter(!is.na(day_type)) %>%
+  mutate(day_type = factor(day_type, levels = c("No-fog day", "Fog day")),
+         month_f = factor(month))
+
+# Linear models: response ~ day type within station, adjusted for month and year
+m_tmax <- lm(tmax ~ Station * day_type + month_f + factor(year), data = fog_vs_clear)
+m_vpd  <- lm(vpd_max ~ Station * day_type + month_f + factor(year), data = fog_vs_clear)
+
+fog_effect <- bind_rows(
+  as.data.frame(pairs(emmeans(m_tmax, ~ day_type | Station), reverse = TRUE)) %>%
+    mutate(variable = "Daily max temperature (°C)"),
+  as.data.frame(pairs(emmeans(m_vpd, ~ day_type | Station), reverse = TRUE)) %>%
+    mutate(variable = "Daily max VPD (kPa)")
+) %>%
+  mutate(lower = estimate - 1.96 * SE, upper = estimate + 1.96 * SE)
+
+write_csv(fog_effect, file.path(table_dir, "fog_effect_temperature_vpd.csv"))
+print(fog_effect)
+
+p_effect <- ggplot(fog_effect, aes(x = Station, y = estimate, color = Station)) +
+  geom_hline(yintercept = 0, color = "gray50") +
+  geom_pointrange(aes(ymin = lower, ymax = upper), size = 0.6) +
+  facet_wrap(~ variable, scales = "free_y") +
+  scale_color_manual(values = station_colors, guide = "none") +
+  scale_x_discrete(labels = station_labels_short) +
+  labs(title = "Difference on fog days compared with no-fog days",
+       subtitle = paste0("Fog day: ≥", fog_day_min_hours, " fog hours; no-fog day: no fog; rain days excluded. ",
+                         "Adjusted for month and year; 95% CI"),
+       x = NULL, y = "Fog day minus no-fog day") +
+  theme_report
+print(p_effect)
+save_plot(p_effect, "fog_cooling_effect")
+
+# Dry-season distributions, for the report figure
+p_vpd <- fog_vs_clear %>%
+  filter(season == "Dry (May-Oct)") %>%
+  ggplot(aes(x = Station, y = vpd_max, fill = day_type)) +
+  geom_boxplot(outlier.alpha = 0.3) +
+  scale_fill_manual(values = c("No-fog day" = "#E2A54A", "Fog day" = "#4EA3D9"), name = NULL) +
+  scale_x_discrete(labels = station_labels_short) +
+  labs(title = "Daily maximum vapor pressure deficit in the dry season",
+       subtitle = "Higher VPD means drier air and more water stress for plants",
+       x = NULL, y = "Daily max VPD (kPa)") +
+  theme_report
+print(p_vpd)
+save_plot(p_vpd, "dry_season_vpd_fog_vs_nofog")
+
+# Stress days: dry-season days with high VPD and no fog
+stress_days <- daily %>%
+  filter(season == "Dry (May-Oct)", !is.na(vpd_max)) %>%
+  group_by(Station, year) %>%
+  summarise(days = n(),
+            high_vpd_no_fog_days = sum(vpd_max > 1.5 & fog_n == 0),
+            pct_high_vpd_no_fog = round(100 * high_vpd_no_fog_days / days, 1),
+            .groups = "drop")
+write_csv(stress_days, file.path(table_dir, "dry_season_stress_days.csv"))
+print(stress_days)
+```
+
+## 4. Zero-inflated models of daily fog duration
+
+Daily fog duration is the number of 10-minute fog records in a day (0-144), and
+about a third of station-days have none. Two kinds of zero-inflated model were fitted:
+
+* **Hurdle (zero-altered) negative binomial**: one part models whether a station
+  has *any* fog that day; the other models *how many* fog records there are on
+  days with fog (zero-truncated negative binomial).
+* **Zero-inflated beta-binomial and negative binomial**, where zeros can come from
+  either part of the model.
+
+Station, season and their interaction are fixed effects in both parts. Date is a
+random effect, because all four stations share the same weather on a given day.
+Zero-inflated models with the date effect only in the count part did not converge:
+a day without fog anywhere can be explained either by the date effect or by the
+zero-inflation term, and the model cannot tell them apart. The hurdle model avoids
+that by giving each part its own date effect, and it has the lowest AIC.
+
+```{r zi-models}
+season_levels <- c("Dry (May-Oct)", "Wet (Nov-Apr)")
+model_data <- daily %>%
+  mutate(season = factor(season, levels = season_levels),
+         date_f = factor(date),
+         not_fog = 144L - fog_n)
+
+fit_quietly <- function(...) {
+  m <- suppressWarnings(glmmTMB(..., data = model_data))
+  list(model = m, converged = m$fit$convergence == 0 && isTRUE(m$sdr$pdHess))
+}
+
+fits <- list(
+  "Hurdle negative binomial (date effect in both parts)" =
+    fit_quietly(fog_n ~ Station * season + (1 | date_f),
+                ziformula = ~ Station * season + (1 | date_f),
+                family = truncated_nbinom2),
+  "Zero-inflated beta-binomial (date effect in zero part)" =
+    fit_quietly(cbind(fog_n, not_fog) ~ Station * season,
+                ziformula = ~ Station * season + (1 | date_f),
+                family = betabinomial),
+  "Zero-inflated negative binomial (date effect in zero part)" =
+    fit_quietly(fog_n ~ Station * season,
+                ziformula = ~ Station * season + (1 | date_f),
+                family = nbinom2),
+  "Zero-inflated beta-binomial (date effect in count part)" =
+    fit_quietly(cbind(fog_n, not_fog) ~ Station * season + (1 | date_f),
+                ziformula = ~ Station * season,
+                family = betabinomial),
+  "Beta-binomial, no zero inflation (date effect)" =
+    fit_quietly(cbind(fog_n, not_fog) ~ Station * season + (1 | date_f),
+                family = betabinomial)
+)
+
+model_compare <- tibble(
+  model     = names(fits),
+  converged = map_lgl(fits, "converged"),
+  AIC       = map_dbl(fits, ~ if (.x$converged) AIC(.x$model) else NA_real_)
+) %>%
+  mutate(delta_AIC = AIC - min(AIC, na.rm = TRUE)) %>%
+  arrange(delta_AIC)
+print(model_compare)
+write_csv(model_compare, file.path(table_dir, "zi_model_comparison.csv"))
+
+m_hurdle <- fits[[1]]$model
+stopifnot(fits[[1]]$converged)
+summary(m_hurdle)
+```
+
+```{r zi-checks}
+# Posterior predictive check: share of fog-free days and mean fog hours, observed vs simulated
+set.seed(1)
+sims <- simulate(m_hurdle, nsim = 200)
+zero_check <- model_data %>%
+  mutate(row = row_number()) %>%
+  group_by(Station) %>%
+  summarise(rows = list(row), observed_pct_no_fog = 100 * mean(fog_n == 0),
+            observed_mean_hours = mean(fog_hours), .groups = "drop") %>%
+  mutate(
+    sim_pct_no_fog = map_dbl(rows, ~ 100 * mean(sapply(sims, function(s) mean(s[.x] == 0)))),
+    sim_mean_hours = map_dbl(rows, ~ mean(sapply(sims, function(s) mean(pmin(s[.x], 144) / 6))))
+  ) %>%
+  select(-rows)
+print(zero_check)
+write_csv(zero_check, file.path(table_dir, "zi_zero_check.csv"))
+```
+
+```{r zi-results}
+# Standardized predictions: every station is predicted on every day in the data set,
+# using that day's estimated date effects, and the predictions are averaged by season.
+# Uncertainty comes from 1000 draws of the fixed effects from their sampling distribution.
+fe_cond <- fixef(m_hurdle)$cond
+fe_zi   <- fixef(m_hurdle)$zi
+V       <- vcov(m_hurdle, full = TRUE)
+idx_c   <- seq_along(fe_cond)
+idx_z   <- length(fe_cond) + seq_along(fe_zi)
+theta   <- sigma(m_hurdle)
+
+re_c <- ranef(m_hurdle)$cond$date_f %>% rownames_to_column("date_f") %>% rename(b_cond = 2)
+re_z <- ranef(m_hurdle)$zi$date_f   %>% rownames_to_column("date_f") %>% rename(b_zi = 2)
+
+grid <- model_data %>%
+  distinct(date_f, season) %>%
+  expand_grid(Station = factor(station_levels, levels = station_levels)) %>%
+  left_join(re_c, by = "date_f") %>%
+  left_join(re_z, by = "date_f")
+
+X_c <- model.matrix(~ Station * season, grid)[, names(fe_cond)]
+X_z <- model.matrix(~ Station * season, grid)[, names(fe_zi)]
+
+hurdle_summaries <- function(beta_c, beta_z) {
+  mu   <- exp(drop(X_c %*% beta_c) + grid$b_cond)
+  p0   <- plogis(drop(X_z %*% beta_z) + grid$b_zi)        # probability of no fog that day
+  nb0  <- (theta / (theta + mu))^theta                       # NB probability of zero
+  cond <- pmin(mu / (1 - nb0), 144)                          # mean records on fog days
+  tibble(Station = grid$Station, season = grid$season,
+         p_no_fog = p0, hours_if_fog = cond / 6, hours = (1 - p0) * cond / 6) %>%
+    group_by(Station, season) %>%
+    summarise(across(c(p_no_fog, hours_if_fog, hours), mean), .groups = "drop")
+}
+
+point <- hurdle_summaries(fe_cond, fe_zi)
+set.seed(42)
+draws <- MASS::mvrnorm(1000, c(fe_cond, fe_zi), V[c(idx_c, idx_z), c(idx_c, idx_z)])
+boot <- map_dfr(seq_len(nrow(draws)), function(i)
+  hurdle_summaries(draws[i, idx_c], draws[i, idx_z]) %>% mutate(draw = i))
+
+zi_summary <- boot %>%
+  group_by(Station, season) %>%
+  summarise(across(c(p_no_fog, hours_if_fog, hours),
+                   list(lo = ~ quantile(.x, 0.025), hi = ~ quantile(.x, 0.975))),
+            .groups = "drop") %>%
+  left_join(point, by = c("Station", "season")) %>%
+  left_join(model_data %>% group_by(Station, season) %>%
+              summarise(n_days = n(), observed_mean_hours = mean(fog_hours),
+                        observed_pct_no_fog = 100 * mean(fog_n == 0), .groups = "drop"),
+            by = c("Station", "season")) %>%
+  relocate(Station, season, n_days, hours, hours_lo, hours_hi,
+           p_no_fog, p_no_fog_lo, p_no_fog_hi, hours_if_fog, hours_if_fog_lo, hours_if_fog_hi)
+print(zi_summary)
+write_csv(zi_summary, file.path(table_dir, "zi_expected_fog_hours.csv"))
+
+# Pairwise station differences in expected fog hours per day, within season
+station_diffs <- boot %>%
+  select(draw, Station, season, hours) %>%
+  inner_join(., ., by = c("draw", "season"), suffix = c("_a", "_b"), relationship = "many-to-many") %>%
+  filter(as.integer(Station_a) < as.integer(Station_b)) %>%
+  mutate(diff = hours_a - hours_b) %>%
+  group_by(season, Station_a, Station_b) %>%
+  summarise(diff_hours = median(diff), lo = quantile(diff, 0.025), hi = quantile(diff, 0.975),
+            .groups = "drop") %>%
+  mutate(clear_difference = lo > 0 | hi < 0)
+print(station_diffs)
+write_csv(station_diffs, file.path(table_dir, "zi_station_differences.csv"))
+
+# Tukey-adjusted contrasts for each model part (at an average day)
+contrasts_cond <- pairs(emmeans(m_hurdle, ~ Station | season, component = "cond"),
+                        type = "response", adjust = "tukey") %>% as.data.frame()
+contrasts_zi <- pairs(emmeans(m_hurdle, ~ Station | season, component = "zi"),
+                      type = "response", adjust = "tukey") %>% as.data.frame()
+write_csv(contrasts_cond, file.path(table_dir, "zi_contrasts_fog_day_duration.csv"))
+write_csv(contrasts_zi, file.path(table_dir, "zi_contrasts_no_fog_probability.csv"))
+print(contrasts_cond)
+print(contrasts_zi)
+
+zi_long <- bind_rows(
+  zi_summary %>% transmute(Station, season, part = "Fog hours per day (all days)",
+                           est = hours, lo = hours_lo, hi = hours_hi, obs = observed_mean_hours),
+  zi_summary %>% transmute(Station, season, part = "Chance of a fog-free day (%)",
+                           est = 100 * p_no_fog, lo = 100 * p_no_fog_lo, hi = 100 * p_no_fog_hi,
+                           obs = observed_pct_no_fog),
+  zi_summary %>% transmute(Station, season, part = "Fog hours on days with fog",
+                           est = hours_if_fog, lo = hours_if_fog_lo, hi = hours_if_fog_hi, obs = NA_real_)
+) %>% mutate(part = factor(part, levels = unique(part)))
+
+p_zi <- ggplot(zi_long, aes(x = Station, y = est, color = Station, shape = season)) +
+  geom_pointrange(aes(ymin = lo, ymax = hi), position = position_dodge(width = 0.5)) +
+  geom_point(aes(y = obs, group = season), position = position_dodge(width = 0.5), color = "black",
+             shape = 4, size = 2, na.rm = TRUE) +
+  facet_wrap(~ part, scales = "free_y") +
+  scale_color_manual(values = station_colors, guide = "none") +
+  scale_shape_manual(values = c(16, 17), name = NULL) +
+  scale_x_discrete(labels = station_labels_short) +
+  labs(title = "Hurdle model estimates of fog by station and season",
+       subtitle = "Standardized to the same days for every station; 95% intervals; × = observed",
+       x = NULL, y = NULL) +
+  theme_report
+print(p_zi)
+save_plot(p_zi, "zi_model_fog_hours", width = 12)
+```
+
+```{r session}
+sessionInfo()
+```

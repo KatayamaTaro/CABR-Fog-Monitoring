@@ -43,9 +43,13 @@ CABR-Fog-Monitoring/
 ├── Data/                         <- NOT on GitHub, you add this yourself (see Step 5)
 │   ├── RAW/                      <- raw station downloads go here
 │   └── PROCESSED/                <- the scripts write their output here
+├── Plots/                        <- figures (mgr_*.png from Manager_Analysis.Rmd) and tables/
+├── Reports/                      <- local report drafts (NOT on GitHub, ignored by Git)
 └── Scripts/
     ├── Combine_fog_data.Rmd      <- MAIN SCRIPT: raw files in, one combined CSV out
     ├── Diagnostic_Plots.Rmd      <- plots and summaries of the combined CSV
+    ├── Manager_Analysis.Rmd      <- analyses for the 2022-2026 report (fog calendar, moisture budget,
+    │                                fog cooling/VPD, zero-inflated hurdle models)
     ├── clean_dat_weewx_file.Rmd  <- optional: converts single .dat files to .csv
     ├── Combine fog files.Rmd     <- OLD version, kept for reference only
     └── Diagnostic Plots.Rmd      <- OLD version, kept for reference only
@@ -119,7 +123,7 @@ Packages are add-ons for R. The scripts need a few of them.
 3. Copy and paste this line into the Console and press **Enter**:
 
    ```r
-   install.packages(c("tidyverse", "lubridate", "gridExtra", "rmarkdown"))
+   install.packages(c("tidyverse", "lubridate", "gridExtra", "rmarkdown", "glmmTMB", "emmeans"))
    ```
 
 4. Wait until the `>` prompt comes back. This can take a few minutes. Red text that says "downloading" or "installing" is normal. Only worry if you see the word **Error**.
@@ -241,7 +245,11 @@ The script rebuilds this file from scratch every time from whatever is in `Data/
 
 The settings at the top of the script (for example the fog leaf wetness threshold, `fog_threshold_mV`) can be changed there if needed.
 
-### 6d. (Optional) Knitting to an HTML report
+### 6d. Make the report analyses
+
+Open **`Scripts/Manager_Analysis.Rmd`** and use **Run > Run All**. It takes a few minutes (the models are the slow part). Figures are saved to `Plots/` with an `mgr_` prefix and summary tables to `Plots/tables/`. These feed the report draft, which is kept locally (`Reports/` is ignored by Git). Settings such as the fog threshold, the dry-season months and the leaf wetness calibration slope are in the Settings chunk at the top.
+
+### 6e. (Optional) Knitting to an HTML report
 
 The **Knit** button turns a script into an HTML report. If you want to knit, first click the small arrow next to **Knit**, choose **Knit Directory > Project Directory**, and then click **Knit**. Without that change, knitting looks for the `Data` folder inside `Scripts/` and fails.
 
