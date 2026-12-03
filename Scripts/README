@@ -1,4 +1,4 @@
-Run Combine_fog_data.Rmd first, then Diagnostic_Plots.Rmd.
+Run Combine_fog_data.Rmd first, then Diagnostic_Plots.Rmd, then Manager_Analysis.Rmd (report analyses).
 Open the project with CABR-Fog-Monitoring.Rproj before running anything.
 See the main README.md in the project folder for full step by step instructions.
 

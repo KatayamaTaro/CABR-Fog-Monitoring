@@ -8,3 +8,11 @@
 .Rproj.user
 
 Data/
+# R temporary workspace files
+.RDataTmp*
+
+# Station-day data table written by Manager_Analysis.Rmd (data, not a summary)
+Plots/tables/daily_station_summary.csv
+
+# Report drafts are kept locally, not on GitHub
+Reports/
